@@ -39,7 +39,7 @@
         </div>
       </div>
       <div id="categoryChips" class="chips"></div>
-      <div class="catalog-hint"><strong>Quick sale</strong><span>Pinned and most-sold items appear first. Search to find anything.</span></div>
+      <div class="catalog-hint"><strong>Quick sale</strong><span>Best sellers appear first. Hold and drag a tile to put it where you want.</span></div>
       <div id="itemGrid" class="item-grid"></div>
     </section>
 
@@ -184,6 +184,14 @@
       <label>Default Tax % <input id="setTax" type="number" min="0" max="100" /></label>
       <label>Receipt Footer <input id="setFooter" placeholder="Thank you!" /></label>
       <button id="saveSettings" class="primary">Save Settings</button>
+      <hr />
+      <h3>Tile Layout</h3>
+      <p class="hint">Press and hold any item tile, then drag it where you want. Your arrangement is saved.</p>
+      <button id="resetLayout">Reset to auto (best sellers first)</button>
+      <hr />
+      <h3>Screen Lock</h3>
+      <p class="hint" id="lockState"></p>
+      <button id="toggleLock">Turn on PIN lock</button>
       <hr />
       <h3>Data Backup</h3>
       <p class="hint">Data lives only in this browser. Back it up regularly.</p>

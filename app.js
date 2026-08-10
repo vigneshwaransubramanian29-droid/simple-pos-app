@@ -5,6 +5,7 @@ const STORAGE_SALES = "pos_sales";
 const STORAGE_SETTINGS = "pos_settings";
 const STORAGE_SECURITY = "pos_security";
 const STORAGE_LAYOUT = "pos_catalog_layout";
+const STORAGE_CUSTOM_ORDER = "pos_catalog_custom";
 
 const defaultItems = [
   { id: "1", name: "Coffee", price: 60, category: "Beverages", stock: 50 },
@@ -46,6 +47,8 @@ let securitySessionUnlocked = false;
 let securityRequest = null;
 let catalogLayout = JSON.parse(localStorage.getItem(STORAGE_LAYOUT) || "{}") || {};
 const saveCatalogLayout = () => localStorage.setItem(STORAGE_LAYOUT, JSON.stringify(catalogLayout));
+// Once the owner drags a tile, their arrangement wins over automatic best-seller sorting.
+let customOrder = localStorage.getItem(STORAGE_CUSTOM_ORDER) === "1";
 
 const fmt = (n) => `${settings.currency}${Number(n).toFixed(2)}`;
 const esc = (s) =>
@@ -90,7 +93,8 @@ function showSecurity(request) {
 }
 function closeSecurity() { securityModal.classList.add("hidden"); securityRequest = null; }
 function protectedAction(action) {
-  if (securitySessionUnlocked) return action();
+  // Lock is opt-in: until the owner sets a PIN in Settings, nothing is gated.
+  if (!loadSecurity() || securitySessionUnlocked) return action();
   showSecurity(action);
 }
 useMaster.addEventListener("click", () => {
@@ -138,14 +142,18 @@ const itemGrid = document.getElementById("itemGrid");
 const searchInput = document.getElementById("search");
 const chipsEl = document.getElementById("categoryChips");
 let selectedCategory = "";
+let lastOrderedIds = [];
 
 // Stable per-category accent colour derived from the name.
 const ACCENTS = ["#2a7d46", "#3a6ea5", "#a4562c", "#7a4fa3", "#b3363f", "#0f7d80", "#8a6d1f"];
 function accentFor(cat) {
   if (!cat) return "#64748b";
-  let h = 0;
-  for (let i = 0; i < cat.length; i++) h = (h * 31 + cat.charCodeAt(i)) % 9973;
-  return ACCENTS[h % ACCENTS.length];
+  let h = 2166136261;
+  for (let i = 0; i < cat.length; i++) {
+    h ^= cat.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ACCENTS[Math.abs(h) % ACCENTS.length];
 }
 
 function refreshCategoryFilter() {
@@ -180,10 +188,12 @@ function renderCatalog() {
     .forEach((s) => (s.lines || []).forEach((l) => (popularity[l.id] = (popularity[l.id] || 0) + l.qty)));
   const ordered = [...items].sort((a, b) => {
     const la = catalogLayout[a.id] || {}, lb = catalogLayout[b.id] || {};
-    if (!q && !selectedCategory && Boolean(la.pinned) !== Boolean(lb.pinned)) return la.pinned ? -1 : 1;
-    if (!q && !selectedCategory && (popularity[b.id] || 0) !== (popularity[a.id] || 0)) return (popularity[b.id] || 0) - (popularity[a.id] || 0);
+    const auto = !customOrder && !q && !selectedCategory;
+    if (auto && Boolean(la.pinned) !== Boolean(lb.pinned)) return la.pinned ? -1 : 1;
+    if (auto && (popularity[b.id] || 0) !== (popularity[a.id] || 0)) return (popularity[b.id] || 0) - (popularity[a.id] || 0);
     return (la.order ?? items.indexOf(a)) - (lb.order ?? items.indexOf(b));
   });
+  lastOrderedIds = ordered.map((i) => i.id);
   const filtered = ordered.filter(
     (i) =>
       (!q || i.name.toLowerCase().includes(q)) &&
@@ -221,10 +231,110 @@ function renderCatalog() {
 }
 
 itemGrid.addEventListener("click", (e) => {
+  if (suppressClick) { suppressClick = false; return; }
   const card = e.target.closest(".item-card");
   if (!card || card.classList.contains("out-of-stock")) return;
   addToCart(card.dataset.id);
 });
+
+// ---------- Drag to rearrange tiles ----------
+// Hold a tile (or click-drag with a mouse) and drop it anywhere in the grid.
+const HOLD_MS = 280;
+const MOUSE_THRESHOLD = 6;
+let drag = null;
+let suppressClick = false;
+
+function beginDrag(x, y) {
+  if (!drag || drag.active) return;
+  drag.active = true;
+  const rect = drag.card.getBoundingClientRect();
+  drag.offsetX = x - rect.left;
+  drag.offsetY = y - rect.top;
+
+  const ghost = drag.card.cloneNode(true);
+  ghost.classList.add("drag-ghost");
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.height = `${rect.height}px`;
+  document.body.appendChild(ghost);
+  drag.ghost = ghost;
+
+  drag.card.classList.add("drag-source");
+  document.body.classList.add("dragging");
+  if (navigator.vibrate) navigator.vibrate(15);
+  moveGhost(x, y);
+}
+
+function moveGhost(x, y) {
+  drag.ghost.style.transform = `translate(${x - drag.offsetX}px, ${y - drag.offsetY}px)`;
+}
+
+function dragOver(x, y) {
+  moveGhost(x, y);
+  drag.ghost.style.visibility = "hidden";
+  const under = document.elementFromPoint(x, y);
+  drag.ghost.style.visibility = "";
+  const target = under && under.closest ? under.closest(".item-card") : null;
+  if (!target || target === drag.card || target.classList.contains("drag-ghost")) return;
+  const rect = target.getBoundingClientRect();
+  const after = x > rect.left + rect.width / 2;
+  itemGrid.insertBefore(drag.card, after ? target.nextSibling : target);
+}
+
+function endDrag(commit) {
+  if (!drag) return;
+  clearTimeout(drag.timer);
+  const wasActive = drag.active;
+  if (wasActive) {
+    drag.ghost.remove();
+    drag.card.classList.remove("drag-source");
+    document.body.classList.remove("dragging");
+    if (commit) persistDragOrder();
+  }
+  suppressClick = wasActive;
+  drag = null;
+}
+
+function persistDragOrder() {
+  const visible = [...itemGrid.querySelectorAll(".item-card")].map((c) => c.dataset.id);
+  const inView = new Set(visible);
+  let v = 0;
+  // Keep items hidden by search/category in place; slot the visible ones into their gaps.
+  const rebuilt = lastOrderedIds.map((id) => (inView.has(id) ? visible[v++] : id));
+  rebuilt.forEach((id, order) => {
+    catalogLayout[id] = { ...(catalogLayout[id] || {}), order };
+  });
+  customOrder = true;
+  localStorage.setItem(STORAGE_CUSTOM_ORDER, "1");
+  saveCatalogLayout();
+  renderCatalog();
+  toast("Tile order saved.", "success");
+}
+
+itemGrid.addEventListener("pointerdown", (e) => {
+  const card = e.target.closest(".item-card");
+  if (!card || e.button > 0) return;
+  drag = { card, startX: e.clientX, startY: e.clientY, active: false, mouse: e.pointerType === "mouse", timer: null };
+  if (!drag.mouse) drag.timer = setTimeout(() => beginDrag(e.clientX, e.clientY), HOLD_MS);
+});
+
+document.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const far = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+  if (!drag.active) {
+    // A finger that moves before the hold completes is scrolling, not dragging.
+    if (!drag.mouse && far > 10) { clearTimeout(drag.timer); drag = null; return; }
+    if (drag.mouse && far > MOUSE_THRESHOLD) beginDrag(e.clientX, e.clientY);
+    return;
+  }
+  dragOver(e.clientX, e.clientY);
+});
+
+document.addEventListener("pointerup", () => endDrag(true));
+document.addEventListener("pointercancel", () => endDrag(false));
+// Suppress page scroll only while a drag is actually in progress.
+itemGrid.addEventListener("touchmove", (e) => { if (drag && drag.active) e.preventDefault(); }, { passive: false });
+itemGrid.addEventListener("contextmenu", (e) => { if (drag && drag.active) e.preventDefault(); });
+
 searchInput.addEventListener("input", renderCatalog);
 
 // ---------- Cart ----------
@@ -683,9 +793,44 @@ document.getElementById("btnSettings").addEventListener("click", () => protected
   document.getElementById("setCurrency").value = settings.currency;
   document.getElementById("setTax").value = settings.defaultTax;
   document.getElementById("setFooter").value = settings.receiptFooter;
+  refreshLockState();
   settingsModal.classList.remove("hidden");
 }));
 document.getElementById("closeSettings").addEventListener("click", () => settingsModal.classList.add("hidden"));
+
+const lockStateEl = document.getElementById("lockState");
+const toggleLockBtn = document.getElementById("toggleLock");
+function refreshLockState() {
+  const on = Boolean(loadSecurity());
+  lockStateEl.textContent = on
+    ? "On — Today, Sales History, Manage Items and Settings ask for your PIN."
+    : "Off — anyone using this device can open every screen.";
+  toggleLockBtn.textContent = on ? "Turn off PIN lock" : "Turn on PIN lock";
+}
+toggleLockBtn.addEventListener("click", () => {
+  if (loadSecurity()) {
+    if (!confirm("Turn off the PIN lock? Every screen becomes open on this device.")) return;
+    localStorage.removeItem(STORAGE_SECURITY);
+    securitySessionUnlocked = false;
+    refreshLockState();
+    toast("PIN lock turned off.", "warn");
+  } else {
+    showSecurity(() => {
+      refreshLockState();
+      settingsModal.classList.remove("hidden");
+    });
+    settingsModal.classList.add("hidden");
+  }
+});
+
+document.getElementById("resetLayout").addEventListener("click", () => {
+  catalogLayout = {};
+  saveCatalogLayout();
+  localStorage.removeItem(STORAGE_CUSTOM_ORDER);
+  customOrder = false;
+  renderCatalog();
+  toast("Tile order reset to best sellers first.", "success");
+});
 
 document.getElementById("saveSettings").addEventListener("click", () => {
   settings = {

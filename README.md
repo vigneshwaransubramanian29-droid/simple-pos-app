@@ -29,6 +29,17 @@ zoom when focusing a field.
 - Underpayment is blocked; optional customer name/phone per sale
 - Printable receipt with store name and custom footer
 
+**Counter layout**
+- Best-selling items float to the front automatically
+- Press and hold any tile (or click-drag on a laptop) to move it anywhere in the grid —
+  put your top sellers under your thumb
+- Your arrangement is saved and survives reloads; reset to automatic from Settings
+
+**Security**
+- Optional PIN lock, **off by default** — the app is fully usable out of the box
+- Turn it on in Settings to require a PIN for Today, Sales History, Manage Items and Settings
+- A master password unlocks if the PIN is forgotten
+
 **Inventory**
 - Optional stock tracking per item
 - Cart cannot exceed available stock; out-of-stock items are not sellable
