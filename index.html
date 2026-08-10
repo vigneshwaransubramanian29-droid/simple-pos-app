@@ -8,26 +8,38 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Simple POS</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
-    <h1 id="storeTitle">Simple POS</h1>
-    <button id="menuToggle" class="menu-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+    <div class="brand">
+      <span class="brand-mark" id="brandMark">S</span>
+      <h1 id="storeTitle">Simple POS</h1>
+    </div>
+    <button id="menuToggle" class="menu-toggle" aria-label="Menu" aria-expanded="false">
+      <span class="bars"></span>
+    </button>
     <div class="topbar-actions" id="topbarActions">
-      <button id="btnSummary">Today</button>
-      <button id="btnHistory">Sales History</button>
-      <button id="btnManage">Manage Items</button>
-      <button id="btnSettings">Settings</button>
+      <button id="btnSummary"><span class="ico">📊</span>Today</button>
+      <button id="btnHistory"><span class="ico">🧾</span>Sales History</button>
+      <button id="btnManage"><span class="ico">📦</span>Manage Items</button>
+      <button id="btnSettings"><span class="ico">⚙️</span>Settings</button>
     </div>
   </header>
 
   <main class="layout">
     <section class="catalog">
       <div class="catalog-controls">
-        <input id="search" type="search" placeholder="Search items..." />
-        <select id="categoryFilter"><option value="">All Categories</option></select>
+        <div class="search-wrap">
+          <span class="search-ico">🔍</span>
+          <input id="search" type="search" placeholder="Search items..." />
+        </div>
       </div>
+      <div id="categoryChips" class="chips"></div>
+      <div class="catalog-hint"><strong>Quick sale</strong><span>Pinned and most-sold items appear first. Search to find anything.</span></div>
       <div id="itemGrid" class="item-grid"></div>
     </section>
 
@@ -63,8 +75,33 @@
   <!-- Mobile sticky cart bar -->
   <button id="cartBar" class="cart-bar" aria-label="Open cart">
     <span class="cb-left"><span id="cartBarCount" class="cb-badge">0</span> items</span>
-    <span class="cb-right">View Cart · <strong id="cartBarTotal">0.00</strong></span>
+    <span class="cb-right">View Cart · <strong id="cartBarTotal">0.00</strong> <span class="cb-arrow">›</span></span>
   </button>
+
+  <div id="toasts" class="toasts"></div>
+
+  <!-- Security setup/unlock -->
+  <div id="securityModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="securityTitle">
+    <div class="modal-box narrow security-box">
+      <div class="security-icon">🔐</div>
+      <h2 id="securityTitle">Protected area</h2>
+      <p id="securityMessage" class="hint">Enter your PIN to continue.</p>
+      <form id="securityForm">
+        <label id="pinField">PIN
+          <input id="securityPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" placeholder="4–6 digits" />
+        </label>
+        <label id="masterField">Master password
+          <input id="securityMaster" type="password" minlength="8" autocomplete="new-password" placeholder="At least 8 characters" />
+        </label>
+        <p id="securityError" class="security-error" role="alert"></p>
+        <div class="modal-actions">
+          <button type="button" id="cancelSecurity">Cancel</button>
+          <button type="submit" id="securitySubmit" class="primary">Unlock</button>
+        </div>
+      </form>
+      <button type="button" id="useMaster" class="text-button">Use master password</button>
+    </div>
+  </div>
 
   <!-- Payment Modal -->
   <div id="paymentModal" class="modal hidden">
@@ -99,6 +136,7 @@
   <div id="manageModal" class="modal hidden">
     <div class="modal-box">
       <h2 id="manageTitle">Manage Items</h2>
+      <p class="hint">Pin your fastest sellers or use ↑ ↓ to place items exactly where you want. The front page automatically puts pinned and most-sold items first.</p>
       <form id="itemForm" class="item-form">
         <input type="hidden" id="itemId" />
         <input id="itemName" placeholder="Item name" required />

@@ -3,6 +3,8 @@
 const STORAGE_ITEMS = "pos_items";
 const STORAGE_SALES = "pos_sales";
 const STORAGE_SETTINGS = "pos_settings";
+const STORAGE_SECURITY = "pos_security";
+const STORAGE_LAYOUT = "pos_catalog_layout";
 
 const defaultItems = [
   { id: "1", name: "Coffee", price: 60, category: "Beverages", stock: 50 },
@@ -40,45 +42,182 @@ let items = loadItems();
 let settings = loadSettings();
 let cart = []; // { id, name, price, qty }
 let pendingTotals = null;
+let securitySessionUnlocked = false;
+let securityRequest = null;
+let catalogLayout = JSON.parse(localStorage.getItem(STORAGE_LAYOUT) || "{}") || {};
+const saveCatalogLayout = () => localStorage.setItem(STORAGE_LAYOUT, JSON.stringify(catalogLayout));
 
 const fmt = (n) => `${settings.currency}${Number(n).toFixed(2)}`;
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+// GitHub Pages has no server. Hashing avoids storing the raw credentials, but this
+// lock is intended for casual/local access control, not protection from devtools.
+async function digest(value) {
+  const bytes = new TextEncoder().encode(value);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const loadSecurity = () => JSON.parse(localStorage.getItem(STORAGE_SECURITY) || "null");
+const saveSecurity = (v) => localStorage.setItem(STORAGE_SECURITY, JSON.stringify(v));
+
+const securityModal = document.getElementById("securityModal");
+const securityForm = document.getElementById("securityForm");
+const pinField = document.getElementById("pinField");
+const masterField = document.getElementById("masterField");
+const pinInput = document.getElementById("securityPin");
+const masterInput = document.getElementById("securityMaster");
+const securityError = document.getElementById("securityError");
+const useMaster = document.getElementById("useMaster");
+let usingMaster = false;
+
+function showSecurity(request) {
+  securityRequest = request;
+  const configured = loadSecurity();
+  const setup = !configured;
+  usingMaster = false;
+  document.getElementById("securityTitle").textContent = setup ? "Set up app security" : "Protected area";
+  document.getElementById("securityMessage").textContent = setup
+    ? "Create a 4–6 digit PIN and a master password. Keep them private."
+    : "Enter your PIN to continue.";
+  document.getElementById("securitySubmit").textContent = setup ? "Save security" : "Unlock";
+  document.getElementById("useMaster").classList.toggle("hidden", setup);
+  pinField.classList.remove("hidden");
+  masterField.classList.toggle("hidden", !setup);
+  pinInput.value = ""; masterInput.value = ""; securityError.textContent = "";
+  securityModal.classList.remove("hidden");
+  setTimeout(() => (setup ? pinInput : pinInput).focus(), 50);
+}
+function closeSecurity() { securityModal.classList.add("hidden"); securityRequest = null; }
+function protectedAction(action) {
+  if (securitySessionUnlocked) return action();
+  showSecurity(action);
+}
+useMaster.addEventListener("click", () => {
+  usingMaster = true;
+  pinField.classList.add("hidden"); masterField.classList.remove("hidden");
+  masterInput.value = ""; securityError.textContent = "Enter your master password."; masterInput.focus();
+});
+document.getElementById("cancelSecurity").addEventListener("click", closeSecurity);
+securityForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const configured = loadSecurity();
+  const setup = !configured;
+  const pin = pinInput.value.trim();
+  const master = masterInput.value;
+  if (setup && (!/^\d{4,6}$/.test(pin) || master.length < 8)) {
+    securityError.textContent = "Use a 4–6 digit PIN and a master password of at least 8 characters."; return;
+  }
+  if (setup) {
+    saveSecurity({ pinHash: await digest(pin), masterHash: await digest(master) });
+    securitySessionUnlocked = true; toast("Security enabled.", "success");
+  } else {
+    const valid = usingMaster ? master && (await digest(master)) === configured.masterHash : /^\d{4,6}$/.test(pin) && (await digest(pin)) === configured.pinHash;
+    if (!valid) { securityError.textContent = "Incorrect PIN or master password."; return; }
+    securitySessionUnlocked = true;
+  }
+  const action = securityRequest; closeSecurity(); if (action) action();
+});
+
+// ---------- Toasts ----------
+const toastsEl = document.getElementById("toasts");
+function toast(message, kind = "info") {
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  toastsEl.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("in"));
+  setTimeout(() => {
+    el.classList.remove("in");
+    setTimeout(() => el.remove(), 250);
+  }, 2200);
+}
+
 // ---------- Catalog ----------
 const itemGrid = document.getElementById("itemGrid");
 const searchInput = document.getElementById("search");
-const categoryFilter = document.getElementById("categoryFilter");
+const chipsEl = document.getElementById("categoryChips");
+let selectedCategory = "";
+
+// Stable per-category accent colour derived from the name.
+const ACCENTS = ["#2a7d46", "#3a6ea5", "#a4562c", "#7a4fa3", "#b3363f", "#0f7d80", "#8a6d1f"];
+function accentFor(cat) {
+  if (!cat) return "#64748b";
+  let h = 0;
+  for (let i = 0; i < cat.length; i++) h = (h * 31 + cat.charCodeAt(i)) % 9973;
+  return ACCENTS[h % ACCENTS.length];
+}
 
 function refreshCategoryFilter() {
-  const current = categoryFilter.value;
   const cats = [...new Set(items.map((i) => i.category).filter(Boolean))];
-  categoryFilter.innerHTML =
-    '<option value="">All Categories</option>' +
-    cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-  if (cats.includes(current)) categoryFilter.value = current;
+  if (selectedCategory && !cats.includes(selectedCategory)) selectedCategory = "";
+  chipsEl.innerHTML =
+    `<button class="chip ${selectedCategory === "" ? "active" : ""}" data-cat="">All</button>` +
+    cats
+      .map(
+        (c) =>
+          `<button class="chip ${selectedCategory === c ? "active" : ""}" data-cat="${esc(c)}"
+             style="--chip:${accentFor(c)}">${esc(c)}</button>`
+      )
+      .join("");
 }
+
+chipsEl.addEventListener("click", (e) => {
+  const chip = e.target.closest(".chip");
+  if (!chip) return;
+  selectedCategory = chip.dataset.cat;
+  refreshCategoryFilter();
+  renderCatalog();
+});
 
 const hasStock = (i) => i.stock !== undefined && i.stock !== null && i.stock !== "";
 
 function renderCatalog() {
   const q = searchInput.value.trim().toLowerCase();
-  const cat = categoryFilter.value;
-  const filtered = items.filter(
-    (i) => (!q || i.name.toLowerCase().includes(q)) && (!cat || i.category === cat)
+  const sales = loadSales();
+  const popularity = {};
+  sales.filter((s) => Date.now() - new Date(s.date).getTime() < 30 * 86400000)
+    .forEach((s) => (s.lines || []).forEach((l) => (popularity[l.id] = (popularity[l.id] || 0) + l.qty)));
+  const ordered = [...items].sort((a, b) => {
+    const la = catalogLayout[a.id] || {}, lb = catalogLayout[b.id] || {};
+    if (!q && !selectedCategory && Boolean(la.pinned) !== Boolean(lb.pinned)) return la.pinned ? -1 : 1;
+    if (!q && !selectedCategory && (popularity[b.id] || 0) !== (popularity[a.id] || 0)) return (popularity[b.id] || 0) - (popularity[a.id] || 0);
+    return (la.order ?? items.indexOf(a)) - (lb.order ?? items.indexOf(b));
+  });
+  const filtered = ordered.filter(
+    (i) =>
+      (!q || i.name.toLowerCase().includes(q)) &&
+      (!selectedCategory || i.category === selectedCategory)
   );
   itemGrid.innerHTML =
     filtered
       .map((i) => {
         const out = hasStock(i) && Number(i.stock) <= 0;
         const low = hasStock(i) && Number(i.stock) > 0 && Number(i.stock) <= 5;
-        return `<div class="item-card ${out ? "out-of-stock" : ""}" data-id="${i.id}">
-        <div class="name">${esc(i.name)}</div>
-        <div class="price">${fmt(i.price)}</div>
-        ${hasStock(i) ? `<div class="stock ${low ? "low" : ""}">${out ? "Out of stock" : `Stock: ${i.stock}`}</div>` : ""}
-      </div>`;
+        const inCart = cart.find((c) => c.id === i.id);
+        const sold = popularity[i.id] || 0;
+        const layout = catalogLayout[i.id] || {};
+        return `<button class="item-card ${out ? "out-of-stock" : ""} ${layout.pinned ? "pinned" : ""}" data-id="${i.id}"
+          style="--accent:${accentFor(i.category)}" ${out ? "disabled" : ""}>
+        ${inCart ? `<span class="in-cart">${inCart.qty}</span>` : ""}
+        <span class="thumb">${esc(i.name.trim().charAt(0).toUpperCase() || "?")}</span>
+        <span class="name">${esc(i.name)}</span>
+        <span class="price">${fmt(i.price)}</span>
+        ${!q && !selectedCategory && (layout.pinned || sold > 0) ? `<span class="item-badge">${layout.pinned ? "Pinned" : `Sold ${sold}`}</span>` : ""}
+        ${
+          hasStock(i)
+            ? `<span class="stock ${low ? "low" : ""} ${out ? "outtag" : ""}">${
+                out ? "Out of stock" : low ? `Only ${i.stock} left` : `Stock ${i.stock}`
+              }</span>`
+            : ""
+        }
+      </button>`;
       })
-      .join("") || "<p style='color:#888'>No items match.</p>";
+      .join("") ||
+    `<div class="empty">
+       <div class="empty-ico">🔍</div>
+       <p>No items match${q ? ` “${esc(searchInput.value.trim())}”` : ""}.</p>
+     </div>`;
 }
 
 itemGrid.addEventListener("click", (e) => {
@@ -87,7 +226,6 @@ itemGrid.addEventListener("click", (e) => {
   addToCart(card.dataset.id);
 });
 searchInput.addEventListener("input", renderCatalog);
-categoryFilter.addEventListener("change", renderCatalog);
 
 // ---------- Cart ----------
 const cartItemsEl = document.getElementById("cartItems");
@@ -104,7 +242,7 @@ function addToCart(id) {
   const line = cart.find((c) => c.id === id);
   const inCart = line ? line.qty : 0;
   if (hasStock(item) && inCart + 1 > Number(item.stock)) {
-    alert(`Only ${item.stock} of ${item.name} left in stock.`);
+    toast(`Only ${item.stock} of ${item.name} left in stock.`, "warn");
     return;
   }
   if (line) line.qty += 1;
@@ -136,8 +274,10 @@ function renderCart() {
         <button class="remove" data-action="remove">x</button>
       </div>`
       )
-      .join("") || "<p style='color:#888'>Cart is empty</p>";
+      .join("") ||
+    `<div class="empty small"><div class="empty-ico">🛒</div><p>Cart is empty — tap an item to add it.</p></div>`;
   computeTotals();
+  renderCatalog();
 }
 
 // ---------- Mobile cart drawer ----------
@@ -229,7 +369,7 @@ const changeDueEl = document.getElementById("changeDue");
 const quickCash = document.getElementById("quickCash");
 
 document.getElementById("btnCheckout").addEventListener("click", () => {
-  if (cart.length === 0) return alert("Cart is empty");
+  if (cart.length === 0) return toast("Cart is empty", "warn");
   pendingTotals = computeTotals();
   document.getElementById("payDue").textContent = fmt(pendingTotals.total);
   cashReceived.value = "";
@@ -279,7 +419,7 @@ document.getElementById("confirmPayment").addEventListener("click", () => {
   const method = payMethod.value;
   const received = Number(cashReceived.value) || 0;
   if (method === "Cash" && received < pendingTotals.total) {
-    return alert("Cash received is less than the total due.");
+    return toast("Cash received is less than the total due.", "error");
   }
 
   cart.forEach((c) => {
@@ -353,14 +493,17 @@ const itemIdField = document.getElementById("itemId");
 const itemSubmitBtn = document.getElementById("itemSubmitBtn");
 const cancelEditBtn = document.getElementById("cancelEdit");
 
-document.getElementById("btnManage").addEventListener("click", () => {
+document.getElementById("btnManage").addEventListener("click", () => protectedAction(() => {
   resetItemForm();
   renderItemTable();
   manageModal.classList.remove("hidden");
-});
+}));
 document.getElementById("closeManage").addEventListener("click", () => manageModal.classList.add("hidden"));
 
 function renderItemTable() {
+  const sales = loadSales();
+  const popularity = {};
+  sales.forEach((s) => (s.lines || []).forEach((l) => (popularity[l.id] = (popularity[l.id] || 0) + l.qty)));
   itemTableBody.innerHTML = items
     .map(
       (i) => `<tr data-id="${i.id}">
@@ -368,7 +511,11 @@ function renderItemTable() {
         <td>${fmt(i.price)}</td>
         <td>${esc(i.category || "")}</td>
         <td>${hasStock(i) ? i.stock : "-"}</td>
-        <td>
+        <td class="item-actions">
+          <button data-action="up" title="Move earlier">↑</button>
+          <button data-action="down" title="Move later">↓</button>
+          <button data-action="pin" class="${catalogLayout[i.id]?.pinned ? "active" : ""}">${catalogLayout[i.id]?.pinned ? "Pinned" : "Pin"}</button>
+          <small>${popularity[i.id] || 0} sold</small>
           <button data-action="edit" class="edit">Edit</button>
           <button data-action="delete">Delete</button>
         </td>
@@ -381,6 +528,17 @@ itemTableBody.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
   const id = e.target.closest("tr").dataset.id;
+  if (["up", "down"].includes(btn.dataset.action)) {
+    const index = items.findIndex((i) => i.id === id);
+    const next = btn.dataset.action === "up" ? index - 1 : index + 1;
+    if (next >= 0 && next < items.length) [items[index], items[next]] = [items[next], items[index]];
+    items.forEach((item, order) => { catalogLayout[item.id] = { ...(catalogLayout[item.id] || {}), order }; });
+    saveItems(items); saveCatalogLayout(); renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+  }
+  if (btn.dataset.action === "pin") {
+    catalogLayout[id] = { ...(catalogLayout[id] || {}), pinned: !catalogLayout[id]?.pinned };
+    saveCatalogLayout(); renderItemTable(); renderCatalog(); return;
+  }
   if (btn.dataset.action === "delete") {
     if (!confirm("Delete this item?")) return;
     items = items.filter((i) => i.id !== id);
@@ -437,7 +595,7 @@ itemForm.addEventListener("submit", (e) => {
 const historyModal = document.getElementById("historyModal");
 const historyList = document.getElementById("historyList");
 
-document.getElementById("btnHistory").addEventListener("click", () => {
+document.getElementById("btnHistory").addEventListener("click", () => protectedAction(() => {
   const sales = loadSales();
   historyList.innerHTML =
     sales
@@ -450,7 +608,7 @@ document.getElementById("btnHistory").addEventListener("click", () => {
       )
       .join("") || "<p>No sales yet</p>";
   historyModal.classList.remove("hidden");
-});
+}));
 document.getElementById("closeHistory").addEventListener("click", () => historyModal.classList.add("hidden"));
 
 function download(filename, content, type) {
@@ -465,7 +623,7 @@ function download(filename, content, type) {
 
 document.getElementById("exportCsv").addEventListener("click", () => {
   const sales = loadSales();
-  if (!sales.length) return alert("No sales to export.");
+  if (!sales.length) return toast("No sales to export.", "warn");
   const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const rows = [
     ["Bill", "Date", "Item", "Qty", "UnitPrice", "LineTotal", "SaleSubtotal", "Discount", "Tax", "SaleTotal", "Method", "Customer"],
@@ -483,7 +641,7 @@ document.getElementById("exportCsv").addEventListener("click", () => {
 });
 
 // ---------- Daily Summary ----------
-document.getElementById("btnSummary").addEventListener("click", () => {
+document.getElementById("btnSummary").addEventListener("click", () => protectedAction(() => {
   const today = new Date().toDateString();
   const sales = loadSales().filter((s) => new Date(s.date).toDateString() === today);
   const total = sales.reduce((s, x) => s + x.total, 0);
@@ -513,20 +671,20 @@ document.getElementById("btnSummary").addEventListener("click", () => {
     ${items.filter((i) => hasStock(i) && Number(i.stock) <= 5).map((i) => `<div class="line"><span>${esc(i.name)}</span><span>${i.stock} left</span></div>`).join("") || "<p class='muted'>All good</p>"}
   `;
   document.getElementById("summaryModal").classList.remove("hidden");
-});
+}));
 document.getElementById("closeSummary").addEventListener("click", () =>
   document.getElementById("summaryModal").classList.add("hidden")
 );
 
 // ---------- Settings + Backup ----------
 const settingsModal = document.getElementById("settingsModal");
-document.getElementById("btnSettings").addEventListener("click", () => {
+document.getElementById("btnSettings").addEventListener("click", () => protectedAction(() => {
   document.getElementById("setStoreName").value = settings.storeName;
   document.getElementById("setCurrency").value = settings.currency;
   document.getElementById("setTax").value = settings.defaultTax;
   document.getElementById("setFooter").value = settings.receiptFooter;
   settingsModal.classList.remove("hidden");
-});
+}));
 document.getElementById("closeSettings").addEventListener("click", () => settingsModal.classList.add("hidden"));
 
 document.getElementById("saveSettings").addEventListener("click", () => {
@@ -575,9 +733,9 @@ document.getElementById("importFile").addEventListener("change", (e) => {
       refreshCategoryFilter();
       renderCatalog();
       renderCart();
-      alert("Backup restored.");
+      toast("Backup restored.", "success");
     } catch (err) {
-      alert("Could not import: " + err.message);
+      toast("Could not import: " + err.message, "error");
     }
   };
   reader.readAsText(file);
