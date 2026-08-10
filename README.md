@@ -1,27 +1,58 @@
 # Simple POS
 
-A lightweight, static Point-of-Sale web app. No backend, no database server — runs entirely
-in the browser using `localStorage` for item catalog and sales history.
+A lightweight, static Point-of-Sale web app for small stores. No backend, no database server —
+runs entirely in the browser and stores data in `localStorage`.
+
+**Live:** https://vigneshwaransubramanian29-droid.github.io/simple-pos-app/
 
 ## Features
-- Item catalog with search + category filter
-- Cart with quantity controls
-- Discount % and Tax % calculation
-- Checkout with printable receipt
-- Stock tracking (optional per item)
-- Sales history log
-- Manage items (add/delete) via built-in UI — no code changes needed
+
+**Selling**
+- Item catalog with search and category filter
+- Cart with quantity controls and per-line remove
+- Discount % and Tax % applied per sale
+- Payment methods: Cash, Card, UPI
+- Cash tendering with quick-cash buttons and automatic change calculation
+- Underpayment is blocked; optional customer name/phone per sale
+- Printable receipt with store name and custom footer
+
+**Inventory**
+- Optional stock tracking per item
+- Cart cannot exceed available stock; out-of-stock items are not sellable
+- Low-stock highlighting (≤5 remaining)
+- Add, edit and delete items from the built-in UI — no code changes needed
+
+**Reporting**
+- Today's summary: sale count, items sold, revenue, average sale, breakdown by payment
+  method, top-selling items, low-stock list
+- Full sales history with bill numbers
+- Export sales to CSV for accounting
+
+**Data safety**
+- Export/import a full JSON backup (items + sales + settings)
+- Configurable store name, currency symbol, default tax rate and receipt footer
 
 ## Run locally
-Just open `index.html` in a browser, or serve the folder with any static server:
+
+Open `index.html` directly in a browser, or serve the folder:
 
 ```
-npx serve .
+python -m http.server 4321
+# then visit http://localhost:4321
 ```
 
-## Data persistence
-All data (items + sales) is stored in the browser's `localStorage`. It is per-browser/device —
-clearing browser data will reset it. There is no server, so nothing is shared between devices.
+## Data persistence — important
+
+All data is stored in the browser's `localStorage`. This means:
+
+- Data is **per browser and per device** — it is not shared between phone and desktop.
+- Clearing browser data / site data will **erase items and sales**.
+- There is no server, no sync, and no multi-user support.
+
+Use **Settings → Export Backup** regularly, especially before clearing browser data or
+switching devices.
 
 ## Hosting
-Deployed via GitHub Pages (static hosting only — free for public repos).
+
+Deployed with GitHub Pages, which serves static files only. That is sufficient here because
+the app has no server-side component.
