@@ -1,0 +1,145 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  background: #f4f5f7;
+  color: #1c1e21;
+}
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 20px;
+  background: #1c2733;
+  color: #fff;
+}
+.topbar h1 { font-size: 20px; margin: 0; }
+.topbar-actions button {
+  margin-left: 8px;
+  padding: 8px 14px;
+  border: none;
+  border-radius: 6px;
+  background: #3a4a5c;
+  color: #fff;
+  cursor: pointer;
+}
+.topbar-actions button:hover { background: #4d6072; }
+
+.layout {
+  display: grid;
+  grid-template-columns: 1fr 340px;
+  gap: 16px;
+  padding: 16px;
+  min-height: calc(100vh - 60px);
+}
+.catalog-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.catalog-controls input, .catalog-controls select {
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid #ccc;
+}
+.catalog-controls input { flex: 1; }
+
+.item-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+.item-card {
+  background: #fff;
+  border-radius: 8px;
+  padding: 12px;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  text-align: center;
+  transition: transform .1s;
+}
+.item-card:hover { transform: translateY(-2px); box-shadow: 0 3px 8px rgba(0,0,0,0.12); }
+.item-card .name { font-weight: 600; margin-bottom: 4px; }
+.item-card .price { color: #2a7d46; font-weight: 600; }
+.item-card .stock { font-size: 11px; color: #888; margin-top: 4px; }
+.item-card.out-of-stock { opacity: 0.5; cursor: not-allowed; }
+
+.cart {
+  background: #fff;
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+}
+.cart h2 { margin-top: 0; }
+.cart-items { flex: 1; overflow-y: auto; max-height: 40vh; }
+.cart-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid #eee;
+  font-size: 14px;
+}
+.cart-line .qty-controls button {
+  width: 22px; height: 22px;
+  border: 1px solid #ccc;
+  background: #f0f0f0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cart-summary .row {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 0;
+  font-size: 14px;
+  align-items: center;
+}
+.cart-summary .row input {
+  width: 60px;
+  padding: 4px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+}
+.cart-summary .total { font-weight: 700; font-size: 16px; border-top: 1px solid #ddd; margin-top: 6px; padding-top: 8px; }
+.cart-actions { display: flex; gap: 8px; margin-top: 10px; }
+.cart-actions button { flex: 1; padding: 10px; border: none; border-radius: 6px; cursor: pointer; background: #e2e2e2; }
+.cart-actions .primary { background: #2a7d46; color: #fff; font-weight: 600; }
+
+.modal {
+  position: fixed; inset: 0;
+  background: rgba(0,0,0,0.4);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 10;
+}
+.modal.hidden { display: none; }
+.modal-box {
+  background: #fff;
+  padding: 20px;
+  border-radius: 10px;
+  width: 90%;
+  max-width: 560px;
+  max-height: 85vh;
+  overflow-y: auto;
+}
+.item-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.item-form input { padding: 8px; border: 1px solid #ccc; border-radius: 6px; flex: 1; min-width: 100px; }
+.item-form button { padding: 8px 14px; border: none; border-radius: 6px; background: #2a7d46; color: #fff; cursor: pointer; }
+
+.item-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.item-table th, .item-table td { text-align: left; padding: 6px; border-bottom: 1px solid #eee; }
+.item-table button { border: none; background: #d64545; color: #fff; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+
+.close-btn { margin-top: 14px; padding: 8px 14px; border: none; border-radius: 6px; background: #555; color: #fff; cursor: pointer; }
+
+.history-list .sale { border-bottom: 1px solid #eee; padding: 8px 0; font-size: 14px; }
+.history-list .sale .head { display: flex; justify-content: space-between; font-weight: 600; }
+
+.receipt-box { max-width: 380px; font-family: monospace; }
+#receiptContent .line { display: flex; justify-content: space-between; }
+#receiptContent hr { border: none; border-top: 1px dashed #999; }
+
+@media (max-width: 800px) {
+  .layout { grid-template-columns: 1fr; }
+}
