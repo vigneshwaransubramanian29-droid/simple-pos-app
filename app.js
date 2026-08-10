@@ -140,6 +140,49 @@ function renderCart() {
   computeTotals();
 }
 
+// ---------- Mobile cart drawer ----------
+const cartPanel = document.getElementById("cartPanel");
+const cartOverlay = document.getElementById("cartOverlay");
+const cartBar = document.getElementById("cartBar");
+
+function updateCartBar() {
+  const count = cart.reduce((s, c) => s + c.qty, 0);
+  document.getElementById("cartBarCount").textContent = count;
+  document.getElementById("cartBarTotal").textContent = totalEl.textContent;
+}
+
+function openCart() {
+  cartPanel.classList.add("open");
+  cartOverlay.classList.remove("hidden");
+}
+function closeCart() {
+  cartPanel.classList.remove("open");
+  cartOverlay.classList.add("hidden");
+}
+cartBar.addEventListener("click", openCart);
+cartOverlay.addEventListener("click", closeCart);
+document.getElementById("closeCart").addEventListener("click", closeCart);
+
+// ---------- Mobile nav menu ----------
+const topbarActions = document.getElementById("topbarActions");
+const menuToggle = document.getElementById("menuToggle");
+menuToggle.addEventListener("click", () => {
+  const open = topbarActions.classList.toggle("open");
+  menuToggle.setAttribute("aria-expanded", String(open));
+});
+function closeMenu() {
+  topbarActions.classList.remove("open");
+  menuToggle.setAttribute("aria-expanded", "false");
+}
+topbarActions.addEventListener("click", (e) => {
+  if (e.target.closest("button")) closeMenu();
+});
+document.addEventListener("click", (e) => {
+  if (!topbarActions.classList.contains("open")) return;
+  if (e.target.closest("#topbarActions") || e.target.closest("#menuToggle")) return;
+  closeMenu();
+});
+
 cartItemsEl.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
@@ -165,6 +208,7 @@ function computeTotals() {
   discountAmtEl.textContent = fmt(discountAmt);
   taxAmtEl.textContent = fmt(taxAmt);
   totalEl.textContent = fmt(total);
+  updateCartBar();
   return { subtotal, discountPct, discountAmt, taxPct, taxAmt, total };
 }
 discountInput.addEventListener("input", computeTotals);
@@ -194,6 +238,7 @@ document.getElementById("btnCheckout").addEventListener("click", () => {
   updateChange();
   renderQuickCash(pendingTotals.total);
   togglePayFields();
+  closeCart();
   paymentModal.classList.remove("hidden");
 });
 

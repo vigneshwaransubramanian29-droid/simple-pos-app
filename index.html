@@ -2,14 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#1c2733" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Simple POS</title>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
     <h1 id="storeTitle">Simple POS</h1>
-    <div class="topbar-actions">
+    <button id="menuToggle" class="menu-toggle" aria-label="Menu" aria-expanded="false">☰</button>
+    <div class="topbar-actions" id="topbarActions">
       <button id="btnSummary">Today</button>
       <button id="btnHistory">Sales History</button>
       <button id="btnManage">Manage Items</button>
@@ -26,8 +31,11 @@
       <div id="itemGrid" class="item-grid"></div>
     </section>
 
-    <aside class="cart">
-      <h2>Cart</h2>
+    <aside class="cart" id="cartPanel">
+      <div class="cart-head">
+        <h2>Cart</h2>
+        <button id="closeCart" class="cart-close" aria-label="Close cart">✕</button>
+      </div>
       <div id="cartItems" class="cart-items"></div>
       <div class="cart-summary">
         <div class="row"><span>Subtotal</span><span id="subtotal">0.00</span></div>
@@ -49,6 +57,14 @@
       </div>
     </aside>
   </main>
+
+  <div id="cartOverlay" class="cart-overlay hidden"></div>
+
+  <!-- Mobile sticky cart bar -->
+  <button id="cartBar" class="cart-bar" aria-label="Open cart">
+    <span class="cb-left"><span id="cartBarCount" class="cb-badge">0</span> items</span>
+    <span class="cb-right">View Cart · <strong id="cartBarTotal">0.00</strong></span>
+  </button>
 
   <!-- Payment Modal -->
   <div id="paymentModal" class="modal hidden">

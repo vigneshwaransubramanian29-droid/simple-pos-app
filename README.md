@@ -5,6 +5,19 @@ runs entirely in the browser and stores data in `localStorage`.
 
 **Live:** https://vigneshwaransubramanian29-droid.github.io/simple-pos-app/
 
+## Devices
+
+Mobile-first — designed for phone use at the counter, and scales up to tablet and laptop.
+
+- **Phone:** catalog fills the screen, cart is a slide-up sheet with a sticky bar showing
+  item count and running total; navigation collapses into a menu. Add to home screen for a
+  full-screen app feel.
+- **Tablet:** same flow with a wider item grid and centred dialogs.
+- **Laptop (≥1000px):** cart docks permanently to the right, full navigation bar, compact controls.
+
+All tap targets are at least 44px on touch devices, and inputs use a 16px font so iOS does not
+zoom when focusing a field.
+
 ## Features
 
 **Selling**
