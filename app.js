@@ -1232,9 +1232,86 @@ function applySettings() {
   taxInput.value = settings.defaultTax;
 }
 
-document.getElementById("exportData").addEventListener("click", () => {
-  const backup = { items, sales: loadSales(), settings, exportedAt: new Date().toISOString() };
-  download(`pos-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2), "application/json");
+// Export reads a single fresh snapshot from storage instead of mixing in-memory
+// state from this tab with newer data saved by another tab. The read shares the
+// exclusive "simple-pos-inventory" Web Lock with checkout/catalog mutations.
+const BACKUP_LOCK_NAME = "simple-pos-inventory";
+const STORAGE_BACKUP_LOCK_LEASE = "pos_checkout_lock";
+
+async function withBackupInventoryLock(task) {
+  if (navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request(BACKUP_LOCK_NAME, { mode: "exclusive" }, task);
+  }
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const now = Date.now();
+    let lease = null;
+    try { lease = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null"); } catch { lease = null; }
+    if (!lease || !lease.expires || lease.expires < now) {
+      localStorage.setItem(STORAGE_BACKUP_LOCK_LEASE, JSON.stringify({ token, expires: now + 5000 }));
+      // Yield so a competing tab can overwrite the lease; last writer wins.
+      await new Promise((r) => setTimeout(r, 15));
+      try { lease = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null"); } catch { lease = null; }
+      if (lease && lease.token === token) {
+        try { return await task(); } finally {
+          try {
+            const current = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null");
+            if (current && current.token === token) localStorage.removeItem(STORAGE_BACKUP_LOCK_LEASE);
+          } catch {}
+        }
+      }
+    }
+    if (Date.now() > deadline) throw new Error("Backup lock timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+function readExportList(raw, label, fallback) {
+  if (raw === null) return fallback();
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new Error(`Stored ${label} are not valid JSON`); }
+  if (!Array.isArray(parsed)) throw new Error(`Stored ${label} are not a list`);
+  return parsed;
+}
+
+function readExportSettings(raw) {
+  if (raw === null) return { ...defaultSettings };
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new Error("Stored settings are not valid JSON"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Stored settings are not an object");
+  }
+  // Copy only known backup fields so credentials or private fields can never leak.
+  const clean = {};
+  for (const key of Object.keys(defaultSettings)) {
+    clean[key] = parsed[key] === undefined ? defaultSettings[key] : parsed[key];
+  }
+  return clean;
+}
+
+async function readBackupSnapshot() {
+  return withBackupInventoryLock(async () => {
+    // Let pending storage writes from another tab land before snapshotting.
+    await new Promise((r) => setTimeout(r, 0));
+    const freshItems = readExportList(
+      localStorage.getItem(STORAGE_ITEMS),
+      "items",
+      () => defaultItems.map((item) => ({ ...item }))
+    );
+    const freshSales = readExportList(localStorage.getItem(STORAGE_SALES), "sales", () => []);
+    const freshSettings = readExportSettings(localStorage.getItem(STORAGE_SETTINGS));
+    return { items: freshItems, sales: freshSales, settings: freshSettings, exportedAt: new Date().toISOString() };
+  });
+}
+
+document.getElementById("exportData").addEventListener("click", async () => {
+  try {
+    const backup = await readBackupSnapshot();
+    download(`pos-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2), "application/json");
+  } catch (err) {
+    toast("Could not export backup: " + err.message, "error");
+  }
 });
 
 document.getElementById("importDataBtn").addEventListener("click", () => document.getElementById("importFile").click());
