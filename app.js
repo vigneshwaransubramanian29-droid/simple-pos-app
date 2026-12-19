@@ -603,6 +603,93 @@ const itemIdField = document.getElementById("itemId");
 const itemSubmitBtn = document.getElementById("itemSubmitBtn");
 const cancelEditBtn = document.getElementById("cancelEdit");
 
+// ---------- Inventory mutation serialization (cross-tab) ----------
+// Manage Items mutations share the exclusive Web Lock "simple-pos-inventory"
+// with checkout so a stale form can never overwrite newer stock or edits.
+// Browsers without Web Locks fall back to a short-lived localStorage lease.
+const INVENTORY_LOCK_NAME = "simple-pos-inventory";
+const STORAGE_INVENTORY_LEASE = "pos_checkout_lock";
+
+async function withInventoryLock(task) {
+  if (navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request(INVENTORY_LOCK_NAME, { mode: "exclusive" }, task);
+  }
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const now = Date.now();
+    let lease = null;
+    try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
+    if (!lease || !lease.expires || lease.expires < now) {
+      localStorage.setItem(STORAGE_INVENTORY_LEASE, JSON.stringify({ token, expires: now + 5000 }));
+      // Yield so a competing tab can overwrite the lease; last writer wins.
+      await new Promise((r) => setTimeout(r, 15));
+      try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
+      if (lease && lease.token === token) {
+        try { return await task(); } finally {
+          try {
+            const current = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null");
+            if (current && current.token === token) localStorage.removeItem(STORAGE_INVENTORY_LEASE);
+          } catch {}
+        }
+      }
+    }
+    if (Date.now() > deadline) throw new Error("Inventory lock timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+function readItemsForUpdate() {
+  const raw = localStorage.getItem(STORAGE_ITEMS);
+  if (raw === null) return defaultItems.map((item) => ({ ...item }));
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored items are not a list");
+  return parsed;
+}
+
+function readCatalogLayoutForUpdate() {
+  const raw = localStorage.getItem(STORAGE_LAYOUT);
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Stored layout is not a map");
+  return parsed;
+}
+
+function writeCatalogLayout(layout) {
+  localStorage.setItem(STORAGE_LAYOUT, JSON.stringify(layout));
+}
+
+function restoreRawValue(key, raw) {
+  if (raw === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, raw);
+}
+
+// Snapshot of the form at the moment Edit was opened, used to tell which
+// fields the owner actually changed (fillItemForm and readItemForm below).
+let itemEditSnapshot = null;
+let itemSaveInProgress = false;
+
+function readItemForm() {
+  const stockRaw = document.getElementById("itemStock").value;
+  return {
+    name: document.getElementById("itemName").value.trim(),
+    price: Number(document.getElementById("itemPrice").value),
+    category: document.getElementById("itemCategory").value.trim(),
+    stock: stockRaw === "" ? null : Number(stockRaw),
+  };
+}
+
+function fillItemForm(item) {
+  itemIdField.value = item.id;
+  document.getElementById("itemName").value = item.name;
+  document.getElementById("itemPrice").value = item.price;
+  document.getElementById("itemCategory").value = item.category || "";
+  document.getElementById("itemStock").value = hasStock(item) ? item.stock : "";
+  itemSubmitBtn.textContent = "Update Item";
+  cancelEditBtn.classList.remove("hidden");
+  itemEditSnapshot = readItemForm();
+}
+
 document.getElementById("btnManage").addEventListener("click", () => protectedAction(() => {
   resetItemForm();
   renderItemTable();
@@ -634,40 +721,104 @@ function renderItemTable() {
     .join("");
 }
 
-itemTableBody.addEventListener("click", (e) => {
+itemTableBody.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
   const id = e.target.closest("tr").dataset.id;
   if (["up", "down"].includes(btn.dataset.action)) {
-    const index = items.findIndex((i) => i.id === id);
-    const next = btn.dataset.action === "up" ? index - 1 : index + 1;
-    if (next >= 0 && next < items.length) [items[index], items[next]] = [items[next], items[index]];
-    items.forEach((item, order) => { catalogLayout[item.id] = { ...(catalogLayout[item.id] || {}), order }; });
-    saveItems(items); saveCatalogLayout(); renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        const latestLayout = readCatalogLayoutForUpdate();
+        const index = latestItems.findIndex((i) => i.id === id);
+        if (index === -1) {
+          return { ok: false, items: latestItems, layout: latestLayout, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const next = btn.dataset.action === "up" ? index - 1 : index + 1;
+        if (next < 0 || next >= latestItems.length) return { ok: true, items: latestItems, layout: latestLayout };
+        const updatedItems = latestItems.slice();
+        [updatedItems[index], updatedItems[next]] = [updatedItems[next], updatedItems[index]];
+        // Recompute order on the freshest layout so pins and other tabs' tile
+        // changes survive this reorder.
+        const updatedLayout = { ...latestLayout };
+        updatedItems.forEach((item, order) => { updatedLayout[item.id] = { ...(updatedLayout[item.id] || {}), order }; });
+        const prevItemsRaw = localStorage.getItem(STORAGE_ITEMS);
+        const prevLayoutRaw = localStorage.getItem(STORAGE_LAYOUT);
+        try {
+          saveItems(updatedItems);
+          writeCatalogLayout(updatedLayout);
+        } catch (err) {
+          // Keep items and tile order consistent if the second write fails.
+          try {
+            restoreRawValue(STORAGE_ITEMS, prevItemsRaw);
+            restoreRawValue(STORAGE_LAYOUT, prevLayoutRaw);
+          } catch {}
+          throw err;
+        }
+        return { ok: true, items: updatedItems, layout: updatedLayout };
+      });
+      items = outcome.items;
+      catalogLayout = outcome.layout;
+      if (!outcome.ok) toast(outcome.error, "error");
+      renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    } catch (err) {
+      toast("Could not reorder items. Please try again.", "error");
+      try { items = readItemsForUpdate(); catalogLayout = readCatalogLayoutForUpdate(); } catch {}
+      renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    }
   }
   if (btn.dataset.action === "pin") {
-    catalogLayout[id] = { ...(catalogLayout[id] || {}), pinned: !catalogLayout[id]?.pinned };
-    saveCatalogLayout(); renderItemTable(); renderCatalog(); return;
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        const latestLayout = readCatalogLayoutForUpdate();
+        if (!latestItems.some((i) => i.id === id)) {
+          return { ok: false, items: latestItems, layout: latestLayout, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const updatedLayout = { ...latestLayout, [id]: { ...(latestLayout[id] || {}), pinned: !latestLayout[id]?.pinned } };
+        writeCatalogLayout(updatedLayout);
+        return { ok: true, items: latestItems, layout: updatedLayout };
+      });
+      items = outcome.items;
+      catalogLayout = outcome.layout;
+      if (!outcome.ok) toast(outcome.error, "error");
+      renderItemTable(); renderCatalog(); return;
+    } catch (err) {
+      toast("Could not update the tile. Please try again.", "error");
+      try { items = readItemsForUpdate(); catalogLayout = readCatalogLayoutForUpdate(); } catch {}
+      renderItemTable(); renderCatalog(); return;
+    }
   }
   if (btn.dataset.action === "delete") {
     if (!confirm("Delete this item?")) return;
-    items = items.filter((i) => i.id !== id);
-    saveItems(items);
-    resetItemForm();
-  } else {
-    const item = items.find((i) => i.id === id);
-    itemIdField.value = item.id;
-    document.getElementById("itemName").value = item.name;
-    document.getElementById("itemPrice").value = item.price;
-    document.getElementById("itemCategory").value = item.category || "";
-    document.getElementById("itemStock").value = hasStock(item) ? item.stock : "";
-    itemSubmitBtn.textContent = "Update Item";
-    cancelEditBtn.classList.remove("hidden");
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        if (!latestItems.some((i) => i.id === id)) {
+          return { ok: false, items: latestItems, error: "This item was already deleted. The list has been refreshed." };
+        }
+        const updatedItems = latestItems.filter((i) => i.id !== id);
+        saveItems(updatedItems);
+        return { ok: true, items: updatedItems };
+      });
+      items = outcome.items;
+      if (!outcome.ok) toast(outcome.error, "error");
+      resetItemForm();
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+    } catch (err) {
+      toast("Could not delete the item. Please try again.", "error");
+      try { items = readItemsForUpdate(); } catch {}
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+    }
     return;
   }
-  renderItemTable();
-  refreshCategoryFilter();
-  renderCatalog();
+  const item = items.find((i) => i.id === id);
+  if (!item) return;
+  fillItemForm(item);
 });
 
 function resetItemForm() {
@@ -675,30 +826,109 @@ function resetItemForm() {
   itemIdField.value = "";
   itemSubmitBtn.textContent = "Add Item";
   cancelEditBtn.classList.add("hidden");
+  itemEditSnapshot = null;
 }
 cancelEditBtn.addEventListener("click", resetItemForm);
 
-itemForm.addEventListener("submit", (e) => {
+itemForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = document.getElementById("itemName").value.trim();
-  const price = Number(document.getElementById("itemPrice").value);
-  const category = document.getElementById("itemCategory").value.trim();
+  if (itemSaveInProgress) return;
+  const current = readItemForm();
   const stockRaw = document.getElementById("itemStock").value;
-  if (!name || isNaN(price)) return;
-
-  const payload = { name, price, category, stock: stockRaw === "" ? null : Number(stockRaw) };
-  const editingId = itemIdField.value;
-  if (editingId) {
-    const item = items.find((i) => i.id === editingId);
-    Object.assign(item, payload);
-  } else {
-    items.push({ id: Date.now().toString(), ...payload });
+  if (!current.name) {
+    toast("Item name is required.", "error");
+    return;
   }
-  saveItems(items);
-  resetItemForm();
-  renderItemTable();
-  refreshCategoryFilter();
-  renderCatalog();
+  if (!Number.isFinite(current.price)) {
+    toast("Price must be a valid number.", "error");
+    return;
+  }
+  if (stockRaw !== "" && !Number.isFinite(current.stock)) {
+    toast("Stock must be a valid number.", "error");
+    return;
+  }
+  const editingId = itemIdField.value;
+  const snapshot = itemEditSnapshot;
+  if (editingId && !snapshot) {
+    toast("The item being edited was reloaded. Open it again to make changes.", "error");
+    resetItemForm();
+    return;
+  }
+
+  itemSaveInProgress = true;
+  itemSubmitBtn.disabled = true;
+  try {
+    const outcome = await withInventoryLock(async () => {
+      // Always merge into the freshest stored list, never the copy this tab
+      // loaded at startup: another tab may have sold or edited items since.
+      const latestItems = readItemsForUpdate();
+      if (editingId) {
+        const index = latestItems.findIndex((i) => i.id === editingId);
+        if (index === -1) {
+          return { ok: false, items: latestItems, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const stored = latestItems[index];
+        const updated = { ...stored };
+        if (current.name !== snapshot.name) updated.name = current.name;
+        if (current.price !== snapshot.price) updated.price = current.price;
+        if (current.category !== snapshot.category) updated.category = current.category;
+        const stockChanged = current.stock !== snapshot.stock;
+        if (stockChanged) {
+          const storedStock = hasStock(stored) ? Number(stored.stock) : null;
+          // Only reject when the owner explicitly changed stock and the stored
+          // stock moved underneath them; a price-only edit leaves stock alone.
+          if (storedStock !== snapshot.stock) {
+            return {
+              ok: false,
+              items: latestItems,
+              error: `Stock for ${stored.name} changed in another tab (now ${storedStock === null ? "not tracked" : storedStock}). The item was reloaded; enter the new stock again if you still want to change it.`,
+            };
+          }
+          updated.stock = current.stock;
+        }
+        const updatedItems = latestItems.slice();
+        updatedItems[index] = updated;
+        saveItems(updatedItems);
+        return { ok: true, items: updatedItems };
+      }
+
+      const takenIds = new Set(latestItems.map((i) => String(i.id)));
+      let newId = Date.now();
+      while (takenIds.has(String(newId))) newId += 1;
+      const updatedItems = [...latestItems, { id: String(newId), ...current }];
+      saveItems(updatedItems);
+      return { ok: true, items: updatedItems };
+    });
+
+    items = outcome.items;
+    if (!outcome.ok) {
+      if (editingId) {
+        const latestItem = items.find((i) => i.id === editingId);
+        if (latestItem) fillItemForm(latestItem);
+        else resetItemForm();
+      }
+      toast(outcome.error, "error");
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+      return;
+    }
+    resetItemForm();
+    renderItemTable();
+    refreshCategoryFilter();
+    renderCatalog();
+  } catch (err) {
+    // Lock timeout, storage quota error or unreadable data: keep the form
+    // intact and tell the user instead of pretending the save worked.
+    toast("Could not save the item. Please try again.", "error");
+    try { items = readItemsForUpdate(); } catch {}
+    renderItemTable();
+    refreshCategoryFilter();
+    renderCatalog();
+  } finally {
+    itemSaveInProgress = false;
+    itemSubmitBtn.disabled = false;
+  }
 });
 
 // ---------- Sales History + CSV ----------
