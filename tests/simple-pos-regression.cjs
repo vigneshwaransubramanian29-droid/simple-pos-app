@@ -134,7 +134,7 @@ test('exact ₹45.83 cash (₹45 notebook, 3% discount, 5% tax) completes and pe
     );
     assert.equal(state.receiptVisible, true, 'receipt should be shown after exact payment');
     assert.ok(state.receiptText.includes('₹45.83'), 'receipt should show the ₹45.83 total');
-    assert.ok(state.receiptText.includes('₹0.00'), 'receipt should show ₹0.00 change');
+    assert.match(state.receiptText, /Change\s*₹0\.00/, 'receipt should show ₹0.00 change');
     assert.equal(state.items.nb, 4, 'one notebook should be deducted from stock');
     assert.equal(Math.round(state.sales[0].total * 100), 4583, 'persisted total should be ₹45.83');
   } finally {

@@ -445,14 +445,23 @@ cartItemsEl.addEventListener("click", (e) => {
   }
 });
 
+// Money is computed in integer paise so the displayed due, the stored sale and
+// cash tendering all compare the same amount instead of a hidden float tail.
+const toPaise = (n) => Math.round((Number(n) || 0) * 100);
+const fromPaise = (p) => p / 100;
+
 function computeTotals() {
-  const subtotal = cart.reduce((s, c) => s + c.price * c.qty, 0);
+  const subtotalPaise = cart.reduce((s, c) => s + toPaise(c.price) * c.qty, 0);
   const discountPct = Math.min(100, Math.max(0, Number(discountInput.value) || 0));
   const taxPct = Math.max(0, Number(taxInput.value) || 0);
-  const discountAmt = (subtotal * discountPct) / 100;
-  const taxable = subtotal - discountAmt;
-  const taxAmt = (taxable * taxPct) / 100;
-  const total = taxable + taxAmt;
+  const discountPaise = Math.round((subtotalPaise * discountPct) / 100);
+  const taxablePaise = subtotalPaise - discountPaise;
+  const taxPaise = Math.round((taxablePaise * taxPct) / 100);
+  const totalPaise = taxablePaise + taxPaise;
+  const subtotal = fromPaise(subtotalPaise);
+  const discountAmt = fromPaise(discountPaise);
+  const taxAmt = fromPaise(taxPaise);
+  const total = fromPaise(totalPaise);
 
   subtotalEl.textContent = fmt(subtotal);
   discountAmtEl.textContent = fmt(discountAmt);
@@ -493,8 +502,9 @@ document.getElementById("btnCheckout").addEventListener("click", () => {
 });
 
 function renderQuickCash(total) {
+  const totalPaise = toPaise(total);
   const notes = [50, 100, 200, 500, 2000];
-  const options = [Math.ceil(total), ...notes.filter((n) => n >= total)];
+  const options = [Math.ceil(totalPaise / 100), ...notes.filter((n) => n * 100 >= totalPaise)];
   quickCash.innerHTML = [...new Set(options)]
     .slice(0, 5)
     .map((v) => `<button type="button" data-v="${v}">${settings.currency}${v}</button>`)
@@ -512,11 +522,15 @@ function togglePayFields() {
 }
 payMethod.addEventListener("change", togglePayFields);
 
+function duePaise() {
+  return pendingTotals ? toPaise(pendingTotals.total) : 0;
+}
+
 function updateChange() {
-  const received = Number(cashReceived.value) || 0;
-  const change = received - (pendingTotals ? pendingTotals.total : 0);
-  changeDueEl.textContent = change >= 0 ? fmt(change) : fmt(0);
-  changeDueEl.classList.toggle("short", change < 0);
+  const receivedPaise = toPaise(cashReceived.value);
+  const changePaise = receivedPaise - duePaise();
+  changeDueEl.textContent = changePaise >= 0 ? fmt(fromPaise(changePaise)) : fmt(0);
+  changeDueEl.classList.toggle("short", changePaise < 0);
 }
 cashReceived.addEventListener("input", updateChange);
 
@@ -582,8 +596,9 @@ async function withCheckoutLock(task) {
 document.getElementById("confirmPayment").addEventListener("click", async () => {
   if (checkoutInProgress || !pendingTotals) return;
   const method = payMethod.value;
-  const received = Number(cashReceived.value) || 0;
-  if (method === "Cash" && received < pendingTotals.total) {
+  const receivedPaise = toPaise(cashReceived.value);
+  const due = duePaise();
+  if (method === "Cash" && receivedPaise < due) {
     return toast("Cash received is less than the total due.", "error");
   }
   if (cart.length === 0) return toast("Cart is empty", "warn");
@@ -598,9 +613,7 @@ document.getElementById("confirmPayment").addEventListener("click", async () => 
     const totals = pendingTotals;
     const customer = document.getElementById("customerName").value.trim() || null;
 
-    const outcome = await withCheckoutLock(async () => {
-      // Give any pending cross-tab storage notifications a chance to land.
-      await new Promise((r) => setTimeout(r, 0));
+    const outcome = await withCheckoutLock(() => {
       const latestItems = readStoredItems();
 
       // Validate against the freshest stored inventory, including products
@@ -634,8 +647,8 @@ document.getElementById("confirmPayment").addEventListener("click", async () => 
         lines,
         ...totals,
         method,
-        cashReceived: method === "Cash" ? received : null,
-        change: method === "Cash" ? received - totals.total : null,
+        cashReceived: method === "Cash" ? fromPaise(receivedPaise) : null,
+        change: method === "Cash" ? fromPaise(receivedPaise - due) : null,
         customer,
       };
       const nextSales = [sale, ...latestSales];
@@ -714,7 +727,7 @@ function showReceipt(sale) {
     <div class="line"><span>Tax (${sale.taxPct}%)</span><span>${fmt(sale.taxAmt)}</span></div>
     <div class="line"><strong>Total</strong><strong>${fmt(sale.total)}</strong></div>
     <div class="line"><span>Paid (${esc(sale.method)})</span><span>${fmt(sale.cashReceived ?? sale.total)}</span></div>
-    ${sale.change ? `<div class="line"><span>Change</span><span>${fmt(sale.change)}</span></div>` : ""}
+    ${sale.method === "Cash" && sale.change != null ? `<div class="line"><span>Change</span><span>${fmt(sale.change)}</span></div>` : ""}
     <hr />
     <div class="r-foot">${esc(settings.receiptFooter)}</div>
   `;
