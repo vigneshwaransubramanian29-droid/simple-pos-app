@@ -539,8 +539,16 @@ document.getElementById("cancelPayment").addEventListener("click", () => {
   pendingTotals = null;
 });
 
-// ---------- Checkout serialization (cross-tab) ----------
-const STORAGE_CHECKOUT_LOCK = "pos_checkout_lock";
+// ---------- Inventory serialization (cross-tab) ----------
+// One exclusive lock serializes every read-modify-write of inventory state:
+// checkout (stock + sales), Manage Items edits/reorders/pins/deletes, and
+// backup export. Web Lock "simple-pos-inventory" is used where available
+// (https/localhost); otherwise a short-lived localStorage lease at the same
+// key provides the fallback so file:// and older browsers still serialize.
+// Contract: withInventoryLock(async () => result) waits for the exclusive lock,
+// runs task only while holding it, returns task's result, and always releases.
+const INVENTORY_LOCK_NAME = "simple-pos-inventory";
+const STORAGE_INVENTORY_LEASE = "pos_checkout_lock";
 let checkoutInProgress = false;
 
 function readStoredItems() {
@@ -559,36 +567,31 @@ function readStoredSales() {
   return parsed;
 }
 
-// Exclusive inventory lock shared with catalog edits: Web Lock
-// "simple-pos-inventory" where available (https/localhost), otherwise a
-// short-lived localStorage lease so file:// and older browsers still serialize.
-// Contract: withCheckoutLock(async () => result) waits for the exclusive lock,
-// runs task only while holding it, returns task's result, and always releases.
-async function withCheckoutLock(task) {
+async function withInventoryLock(task) {
   if (navigator.locks && typeof navigator.locks.request === "function") {
-    return navigator.locks.request("simple-pos-inventory", { mode: "exclusive" }, task);
+    return navigator.locks.request(INVENTORY_LOCK_NAME, { mode: "exclusive" }, task);
   }
   const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const deadline = Date.now() + 8000;
   for (;;) {
     const now = Date.now();
     let lease = null;
-    try { lease = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null"); } catch { lease = null; }
+    try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
     if (!lease || !lease.expires || lease.expires < now) {
-      localStorage.setItem(STORAGE_CHECKOUT_LOCK, JSON.stringify({ token, expires: now + 5000 }));
+      localStorage.setItem(STORAGE_INVENTORY_LEASE, JSON.stringify({ token, expires: now + 5000 }));
       // Yield so a competing tab can overwrite the lease; last writer wins.
       await new Promise((r) => setTimeout(r, 15));
-      try { lease = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null"); } catch { lease = null; }
+      try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
       if (lease && lease.token === token) {
         try { return await task(); } finally {
           try {
-            const current = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null");
-            if (current && current.token === token) localStorage.removeItem(STORAGE_CHECKOUT_LOCK);
+            const current = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null");
+            if (current && current.token === token) localStorage.removeItem(STORAGE_INVENTORY_LEASE);
           } catch {}
         }
       }
     }
-    if (Date.now() > deadline) throw new Error("Checkout lock timed out");
+    if (Date.now() > deadline) throw new Error("Inventory lock timed out");
     await new Promise((r) => setTimeout(r, 25));
   }
 }
@@ -613,7 +616,7 @@ document.getElementById("confirmPayment").addEventListener("click", async () => 
     const totals = pendingTotals;
     const customer = document.getElementById("customerName").value.trim() || null;
 
-    const outcome = await withCheckoutLock(() => {
+    const outcome = await withInventoryLock(() => {
       const latestItems = readStoredItems();
 
       // Validate against the freshest stored inventory, including products
@@ -744,41 +747,8 @@ const itemIdField = document.getElementById("itemId");
 const itemSubmitBtn = document.getElementById("itemSubmitBtn");
 const cancelEditBtn = document.getElementById("cancelEdit");
 
-// ---------- Inventory mutation serialization (cross-tab) ----------
-// Manage Items mutations share the exclusive Web Lock "simple-pos-inventory"
-// with checkout so a stale form can never overwrite newer stock or edits.
-// Browsers without Web Locks fall back to a short-lived localStorage lease.
-const INVENTORY_LOCK_NAME = "simple-pos-inventory";
-const STORAGE_INVENTORY_LEASE = "pos_checkout_lock";
-
-async function withInventoryLock(task) {
-  if (navigator.locks && typeof navigator.locks.request === "function") {
-    return navigator.locks.request(INVENTORY_LOCK_NAME, { mode: "exclusive" }, task);
-  }
-  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + 8000;
-  for (;;) {
-    const now = Date.now();
-    let lease = null;
-    try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
-    if (!lease || !lease.expires || lease.expires < now) {
-      localStorage.setItem(STORAGE_INVENTORY_LEASE, JSON.stringify({ token, expires: now + 5000 }));
-      // Yield so a competing tab can overwrite the lease; last writer wins.
-      await new Promise((r) => setTimeout(r, 15));
-      try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
-      if (lease && lease.token === token) {
-        try { return await task(); } finally {
-          try {
-            const current = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null");
-            if (current && current.token === token) localStorage.removeItem(STORAGE_INVENTORY_LEASE);
-          } catch {}
-        }
-      }
-    }
-    if (Date.now() > deadline) throw new Error("Inventory lock timed out");
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
+// Manage Items mutations use the shared withInventoryLock defined above so a
+// stale form can never overwrite newer stock or edits from checkout or another tab.
 
 function readItemsForUpdate() {
   const raw = localStorage.getItem(STORAGE_ITEMS);
@@ -1234,39 +1204,7 @@ function applySettings() {
 
 // Export reads a single fresh snapshot from storage instead of mixing in-memory
 // state from this tab with newer data saved by another tab. The read shares the
-// exclusive "simple-pos-inventory" Web Lock with checkout/catalog mutations.
-const BACKUP_LOCK_NAME = "simple-pos-inventory";
-const STORAGE_BACKUP_LOCK_LEASE = "pos_checkout_lock";
-
-async function withBackupInventoryLock(task) {
-  if (navigator.locks && typeof navigator.locks.request === "function") {
-    return navigator.locks.request(BACKUP_LOCK_NAME, { mode: "exclusive" }, task);
-  }
-  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + 8000;
-  for (;;) {
-    const now = Date.now();
-    let lease = null;
-    try { lease = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null"); } catch { lease = null; }
-    if (!lease || !lease.expires || lease.expires < now) {
-      localStorage.setItem(STORAGE_BACKUP_LOCK_LEASE, JSON.stringify({ token, expires: now + 5000 }));
-      // Yield so a competing tab can overwrite the lease; last writer wins.
-      await new Promise((r) => setTimeout(r, 15));
-      try { lease = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null"); } catch { lease = null; }
-      if (lease && lease.token === token) {
-        try { return await task(); } finally {
-          try {
-            const current = JSON.parse(localStorage.getItem(STORAGE_BACKUP_LOCK_LEASE) || "null");
-            if (current && current.token === token) localStorage.removeItem(STORAGE_BACKUP_LOCK_LEASE);
-          } catch {}
-        }
-      }
-    }
-    if (Date.now() > deadline) throw new Error("Backup lock timed out");
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
-
+// single inventory lock with checkout and catalog mutations.
 function readExportList(raw, label, fallback) {
   if (raw === null) return fallback();
   let parsed;
@@ -1291,7 +1229,7 @@ function readExportSettings(raw) {
 }
 
 async function readBackupSnapshot() {
-  return withBackupInventoryLock(async () => {
+  return withInventoryLock(async () => {
     // Let pending storage writes from another tab land before snapshotting.
     await new Promise((r) => setTimeout(r, 0));
     const freshItems = readExportList(
