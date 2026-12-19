@@ -525,40 +525,168 @@ document.getElementById("cancelPayment").addEventListener("click", () => {
   pendingTotals = null;
 });
 
-document.getElementById("confirmPayment").addEventListener("click", () => {
+// ---------- Checkout serialization (cross-tab) ----------
+const STORAGE_CHECKOUT_LOCK = "pos_checkout_lock";
+let checkoutInProgress = false;
+
+function readStoredItems() {
+  const raw = localStorage.getItem(STORAGE_ITEMS);
+  if (raw === null) return [...defaultItems];
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored items are not a list");
+  return parsed;
+}
+
+function readStoredSales() {
+  const raw = localStorage.getItem(STORAGE_SALES);
+  if (raw === null) return [];
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored sales are not a list");
+  return parsed;
+}
+
+// Exclusive inventory lock shared with catalog edits: Web Lock
+// "simple-pos-inventory" where available (https/localhost), otherwise a
+// short-lived localStorage lease so file:// and older browsers still serialize.
+// Contract: withCheckoutLock(async () => result) waits for the exclusive lock,
+// runs task only while holding it, returns task's result, and always releases.
+async function withCheckoutLock(task) {
+  if (navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("simple-pos-inventory", { mode: "exclusive" }, task);
+  }
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const now = Date.now();
+    let lease = null;
+    try { lease = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null"); } catch { lease = null; }
+    if (!lease || !lease.expires || lease.expires < now) {
+      localStorage.setItem(STORAGE_CHECKOUT_LOCK, JSON.stringify({ token, expires: now + 5000 }));
+      // Yield so a competing tab can overwrite the lease; last writer wins.
+      await new Promise((r) => setTimeout(r, 15));
+      try { lease = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null"); } catch { lease = null; }
+      if (lease && lease.token === token) {
+        try { return await task(); } finally {
+          try {
+            const current = JSON.parse(localStorage.getItem(STORAGE_CHECKOUT_LOCK) || "null");
+            if (current && current.token === token) localStorage.removeItem(STORAGE_CHECKOUT_LOCK);
+          } catch {}
+        }
+      }
+    }
+    if (Date.now() > deadline) throw new Error("Checkout lock timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+document.getElementById("confirmPayment").addEventListener("click", async () => {
+  if (checkoutInProgress || !pendingTotals) return;
   const method = payMethod.value;
   const received = Number(cashReceived.value) || 0;
   if (method === "Cash" && received < pendingTotals.total) {
     return toast("Cash received is less than the total due.", "error");
   }
+  if (cart.length === 0) return toast("Cart is empty", "warn");
 
-  cart.forEach((c) => {
-    const item = items.find((i) => i.id === c.id);
-    if (item && hasStock(item)) item.stock = Math.max(0, Number(item.stock) - c.qty);
-  });
-  saveItems(items);
+  const confirmBtn = document.getElementById("confirmPayment");
+  checkoutInProgress = true;
+  confirmBtn.disabled = true;
+  try {
+    // Snapshot what the cashier confirmed so a stale or later mutation cannot
+    // change the lines or totals that get committed.
+    const lines = cart.map((c) => ({ ...c }));
+    const totals = pendingTotals;
+    const customer = document.getElementById("customerName").value.trim() || null;
 
-  const sale = {
-    id: Date.now().toString(),
-    date: new Date().toISOString(),
-    lines: [...cart],
-    ...pendingTotals,
-    method,
-    cashReceived: method === "Cash" ? received : null,
-    change: method === "Cash" ? received - pendingTotals.total : null,
-    customer: document.getElementById("customerName").value.trim() || null,
-  };
-  const sales = loadSales();
-  sales.unshift(sale);
-  saveSales(sales);
+    const outcome = await withCheckoutLock(async () => {
+      // Give any pending cross-tab storage notifications a chance to land.
+      await new Promise((r) => setTimeout(r, 0));
+      const latestItems = readStoredItems();
 
-  paymentModal.classList.add("hidden");
-  showReceipt(sale);
-  cart = [];
-  pendingTotals = null;
-  discountInput.value = 0;
-  renderCart();
-  renderCatalog();
+      // Validate against the freshest stored inventory, including products
+      // deleted in another tab.
+      for (const c of lines) {
+        const item = latestItems.find((i) => i.id === c.id);
+        if (!item) {
+          return { ok: false, items: latestItems, error: `${c.name} is no longer available.` };
+        }
+        if (hasStock(item) && c.qty > Number(item.stock)) {
+          const left = Math.max(0, Number(item.stock));
+          return { ok: false, items: latestItems, error: `Only ${left} of ${item.name} left in stock.` };
+        }
+      }
+
+      // Apply only this sale's decrements onto the latest stored list so edits,
+      // new products and other tabs' sales are never overwritten.
+      const updatedItems = latestItems.map((item) => {
+        const line = lines.find((l) => l.id === item.id);
+        if (!line || !hasStock(item)) return item;
+        return { ...item, stock: Math.max(0, Number(item.stock) - line.qty) };
+      });
+
+      const latestSales = readStoredSales();
+      const takenIds = new Set(latestSales.map((s) => String(s && s.id)));
+      let saleId = Date.now();
+      while (takenIds.has(String(saleId))) saleId += 1;
+      const sale = {
+        id: String(saleId),
+        date: new Date().toISOString(),
+        lines,
+        ...totals,
+        method,
+        cashReceived: method === "Cash" ? received : null,
+        change: method === "Cash" ? received - totals.total : null,
+        customer,
+      };
+      const nextSales = [sale, ...latestSales];
+
+      const prevItemsRaw = localStorage.getItem(STORAGE_ITEMS);
+      const prevSalesRaw = localStorage.getItem(STORAGE_SALES);
+      try {
+        saveItems(updatedItems);
+        saveSales(nextSales);
+      } catch (err) {
+        // Roll back both keys so a partial write never leaves stock and sales
+        // out of sync.
+        try {
+          if (prevItemsRaw === null) localStorage.removeItem(STORAGE_ITEMS);
+          else localStorage.setItem(STORAGE_ITEMS, prevItemsRaw);
+          if (prevSalesRaw === null) localStorage.removeItem(STORAGE_SALES);
+          else localStorage.setItem(STORAGE_SALES, prevSalesRaw);
+        } catch {}
+        return { ok: false, items: latestItems, error: "Could not save the sale. Please check storage space and try again." };
+      }
+      return { ok: true, items: updatedItems, sale };
+    });
+
+    if (!outcome.ok) {
+      if (outcome.items) items = outcome.items;
+      renderCatalog();
+      renderCart();
+      toast(outcome.error, "error");
+      return;
+    }
+
+    items = outcome.items;
+    paymentModal.classList.add("hidden");
+    showReceipt(outcome.sale);
+    cart = [];
+    pendingTotals = null;
+    discountInput.value = 0;
+    renderCart();
+    renderCatalog();
+  } catch (err) {
+    // Lock timeout, unreadable storage, or anything unexpected: leave stored
+    // data untouched and keep the cart so the cashier can retry.
+    toast("Could not complete the sale. Please try again.", "error");
+    try {
+      items = readStoredItems();
+      renderCatalog();
+    } catch {}
+  } finally {
+    checkoutInProgress = false;
+    confirmBtn.disabled = false;
+  }
 });
 
 // ---------- Receipt ----------
