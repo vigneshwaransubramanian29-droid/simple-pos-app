@@ -752,6 +752,15 @@ document.getElementById("exportCsv").addEventListener("click", () => {
 
 // ---------- Daily Summary ----------
 document.getElementById("btnSummary").addEventListener("click", () => protectedAction(() => {
+  // Another tab may have sold the last unit since this tab opened.
+  // Never seed defaults or overwrite the active cart when reading a report.
+  let summaryItems;
+  try {
+    summaryItems = JSON.parse(localStorage.getItem(STORAGE_ITEMS));
+    if (!Array.isArray(summaryItems)) throw new Error('Missing inventory');
+  } catch {
+    return toast("Cannot load current stock. Please reopen the summary.", "error");
+  }
   const today = new Date().toDateString();
   const sales = loadSales().filter((s) => new Date(s.date).toDateString() === today);
   const total = sales.reduce((s, x) => s + x.total, 0);
@@ -778,7 +787,7 @@ document.getElementById("btnSummary").addEventListener("click", () => protectedA
     ${topList.map(([n, q]) => `<div class="line"><span>${esc(n)}</span><span>${q} sold</span></div>`).join("") || "<p class='muted'>None</p>"}
     <hr />
     <h4>Low stock (≤5)</h4>
-    ${items.filter((i) => hasStock(i) && Number(i.stock) <= 5).map((i) => `<div class="line"><span>${esc(i.name)}</span><span>${i.stock} left</span></div>`).join("") || "<p class='muted'>All good</p>"}
+    ${summaryItems.filter((i) => hasStock(i) && Number(i.stock) <= 5).map((i) => `<div class="line"><span>${esc(i.name)}</span><span>${i.stock} left</span></div>`).join("") || "<p class='muted'>All good</p>"}
   `;
   document.getElementById("summaryModal").classList.remove("hidden");
 }));
