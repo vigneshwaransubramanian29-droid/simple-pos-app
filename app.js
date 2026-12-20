@@ -445,14 +445,23 @@ cartItemsEl.addEventListener("click", (e) => {
   }
 });
 
+// Money is computed in integer paise so the displayed due, the stored sale and
+// cash tendering all compare the same amount instead of a hidden float tail.
+const toPaise = (n) => Math.round((Number(n) || 0) * 100);
+const fromPaise = (p) => p / 100;
+
 function computeTotals() {
-  const subtotal = cart.reduce((s, c) => s + c.price * c.qty, 0);
+  const subtotalPaise = cart.reduce((s, c) => s + toPaise(c.price) * c.qty, 0);
   const discountPct = Math.min(100, Math.max(0, Number(discountInput.value) || 0));
   const taxPct = Math.max(0, Number(taxInput.value) || 0);
-  const discountAmt = (subtotal * discountPct) / 100;
-  const taxable = subtotal - discountAmt;
-  const taxAmt = (taxable * taxPct) / 100;
-  const total = taxable + taxAmt;
+  const discountPaise = Math.round((subtotalPaise * discountPct) / 100);
+  const taxablePaise = subtotalPaise - discountPaise;
+  const taxPaise = Math.round((taxablePaise * taxPct) / 100);
+  const totalPaise = taxablePaise + taxPaise;
+  const subtotal = fromPaise(subtotalPaise);
+  const discountAmt = fromPaise(discountPaise);
+  const taxAmt = fromPaise(taxPaise);
+  const total = fromPaise(totalPaise);
 
   subtotalEl.textContent = fmt(subtotal);
   discountAmtEl.textContent = fmt(discountAmt);
@@ -493,8 +502,9 @@ document.getElementById("btnCheckout").addEventListener("click", () => {
 });
 
 function renderQuickCash(total) {
+  const totalPaise = toPaise(total);
   const notes = [50, 100, 200, 500, 2000];
-  const options = [Math.ceil(total), ...notes.filter((n) => n >= total)];
+  const options = [Math.ceil(totalPaise / 100), ...notes.filter((n) => n * 100 >= totalPaise)];
   quickCash.innerHTML = [...new Set(options)]
     .slice(0, 5)
     .map((v) => `<button type="button" data-v="${v}">${settings.currency}${v}</button>`)
@@ -512,11 +522,15 @@ function togglePayFields() {
 }
 payMethod.addEventListener("change", togglePayFields);
 
+function duePaise() {
+  return pendingTotals ? toPaise(pendingTotals.total) : 0;
+}
+
 function updateChange() {
-  const received = Number(cashReceived.value) || 0;
-  const change = received - (pendingTotals ? pendingTotals.total : 0);
-  changeDueEl.textContent = change >= 0 ? fmt(change) : fmt(0);
-  changeDueEl.classList.toggle("short", change < 0);
+  const receivedPaise = toPaise(cashReceived.value);
+  const changePaise = receivedPaise - duePaise();
+  changeDueEl.textContent = changePaise >= 0 ? fmt(fromPaise(changePaise)) : fmt(0);
+  changeDueEl.classList.toggle("short", changePaise < 0);
 }
 cashReceived.addEventListener("input", updateChange);
 
@@ -525,40 +539,170 @@ document.getElementById("cancelPayment").addEventListener("click", () => {
   pendingTotals = null;
 });
 
-document.getElementById("confirmPayment").addEventListener("click", () => {
+// ---------- Inventory serialization (cross-tab) ----------
+// One exclusive lock serializes every read-modify-write of inventory state:
+// checkout (stock + sales), Manage Items edits/reorders/pins/deletes, and
+// backup export. Web Lock "simple-pos-inventory" is used where available
+// (https/localhost); otherwise a short-lived localStorage lease at the same
+// key provides the fallback so file:// and older browsers still serialize.
+// Contract: withInventoryLock(async () => result) waits for the exclusive lock,
+// runs task only while holding it, returns task's result, and always releases.
+const INVENTORY_LOCK_NAME = "simple-pos-inventory";
+const STORAGE_INVENTORY_LEASE = "pos_checkout_lock";
+let checkoutInProgress = false;
+
+function readStoredItems() {
+  const raw = localStorage.getItem(STORAGE_ITEMS);
+  if (raw === null) return [...defaultItems];
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored items are not a list");
+  return parsed;
+}
+
+function readStoredSales() {
+  const raw = localStorage.getItem(STORAGE_SALES);
+  if (raw === null) return [];
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored sales are not a list");
+  return parsed;
+}
+
+async function withInventoryLock(task) {
+  if (navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request(INVENTORY_LOCK_NAME, { mode: "exclusive" }, task);
+  }
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const now = Date.now();
+    let lease = null;
+    try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
+    if (!lease || !lease.expires || lease.expires < now) {
+      localStorage.setItem(STORAGE_INVENTORY_LEASE, JSON.stringify({ token, expires: now + 5000 }));
+      // Yield so a competing tab can overwrite the lease; last writer wins.
+      await new Promise((r) => setTimeout(r, 15));
+      try { lease = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null"); } catch { lease = null; }
+      if (lease && lease.token === token) {
+        try { return await task(); } finally {
+          try {
+            const current = JSON.parse(localStorage.getItem(STORAGE_INVENTORY_LEASE) || "null");
+            if (current && current.token === token) localStorage.removeItem(STORAGE_INVENTORY_LEASE);
+          } catch {}
+        }
+      }
+    }
+    if (Date.now() > deadline) throw new Error("Inventory lock timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+document.getElementById("confirmPayment").addEventListener("click", async () => {
+  if (checkoutInProgress || !pendingTotals) return;
   const method = payMethod.value;
-  const received = Number(cashReceived.value) || 0;
-  if (method === "Cash" && received < pendingTotals.total) {
+  const receivedPaise = toPaise(cashReceived.value);
+  const due = duePaise();
+  if (method === "Cash" && receivedPaise < due) {
     return toast("Cash received is less than the total due.", "error");
   }
+  if (cart.length === 0) return toast("Cart is empty", "warn");
 
-  cart.forEach((c) => {
-    const item = items.find((i) => i.id === c.id);
-    if (item && hasStock(item)) item.stock = Math.max(0, Number(item.stock) - c.qty);
-  });
-  saveItems(items);
+  const confirmBtn = document.getElementById("confirmPayment");
+  checkoutInProgress = true;
+  confirmBtn.disabled = true;
+  try {
+    // Snapshot what the cashier confirmed so a stale or later mutation cannot
+    // change the lines or totals that get committed.
+    const lines = cart.map((c) => ({ ...c }));
+    const totals = pendingTotals;
+    const customer = document.getElementById("customerName").value.trim() || null;
 
-  const sale = {
-    id: Date.now().toString(),
-    date: new Date().toISOString(),
-    lines: [...cart],
-    ...pendingTotals,
-    method,
-    cashReceived: method === "Cash" ? received : null,
-    change: method === "Cash" ? received - pendingTotals.total : null,
-    customer: document.getElementById("customerName").value.trim() || null,
-  };
-  const sales = loadSales();
-  sales.unshift(sale);
-  saveSales(sales);
+    const outcome = await withInventoryLock(() => {
+      const latestItems = readStoredItems();
 
-  paymentModal.classList.add("hidden");
-  showReceipt(sale);
-  cart = [];
-  pendingTotals = null;
-  discountInput.value = 0;
-  renderCart();
-  renderCatalog();
+      // Validate against the freshest stored inventory, including products
+      // deleted in another tab.
+      for (const c of lines) {
+        const item = latestItems.find((i) => i.id === c.id);
+        if (!item) {
+          return { ok: false, items: latestItems, error: `${c.name} is no longer available.` };
+        }
+        if (hasStock(item) && c.qty > Number(item.stock)) {
+          const left = Math.max(0, Number(item.stock));
+          return { ok: false, items: latestItems, error: `Only ${left} of ${item.name} left in stock.` };
+        }
+      }
+
+      // Apply only this sale's decrements onto the latest stored list so edits,
+      // new products and other tabs' sales are never overwritten.
+      const updatedItems = latestItems.map((item) => {
+        const line = lines.find((l) => l.id === item.id);
+        if (!line || !hasStock(item)) return item;
+        return { ...item, stock: Math.max(0, Number(item.stock) - line.qty) };
+      });
+
+      const latestSales = readStoredSales();
+      const takenIds = new Set(latestSales.map((s) => String(s && s.id)));
+      let saleId = Date.now();
+      while (takenIds.has(String(saleId))) saleId += 1;
+      const sale = {
+        id: String(saleId),
+        date: new Date().toISOString(),
+        lines,
+        ...totals,
+        method,
+        cashReceived: method === "Cash" ? fromPaise(receivedPaise) : null,
+        change: method === "Cash" ? fromPaise(receivedPaise - due) : null,
+        customer,
+      };
+      const nextSales = [sale, ...latestSales];
+
+      const prevItemsRaw = localStorage.getItem(STORAGE_ITEMS);
+      const prevSalesRaw = localStorage.getItem(STORAGE_SALES);
+      try {
+        saveItems(updatedItems);
+        saveSales(nextSales);
+      } catch (err) {
+        // Roll back both keys so a partial write never leaves stock and sales
+        // out of sync.
+        try {
+          if (prevItemsRaw === null) localStorage.removeItem(STORAGE_ITEMS);
+          else localStorage.setItem(STORAGE_ITEMS, prevItemsRaw);
+          if (prevSalesRaw === null) localStorage.removeItem(STORAGE_SALES);
+          else localStorage.setItem(STORAGE_SALES, prevSalesRaw);
+        } catch {}
+        return { ok: false, items: latestItems, error: "Could not save the sale. Please check storage space and try again." };
+      }
+      return { ok: true, items: updatedItems, sale };
+    });
+
+    if (!outcome.ok) {
+      if (outcome.items) items = outcome.items;
+      renderCatalog();
+      renderCart();
+      toast(outcome.error, "error");
+      return;
+    }
+
+    items = outcome.items;
+    paymentModal.classList.add("hidden");
+    showReceipt(outcome.sale);
+    cart = [];
+    pendingTotals = null;
+    discountInput.value = 0;
+    renderCart();
+    renderCatalog();
+  } catch (err) {
+    // Lock timeout, unreadable storage, or anything unexpected: leave stored
+    // data untouched and keep the cart so the cashier can retry.
+    toast("Could not complete the sale. Please try again.", "error");
+    try {
+      items = readStoredItems();
+      renderCatalog();
+    } catch {}
+  } finally {
+    checkoutInProgress = false;
+    confirmBtn.disabled = false;
+  }
 });
 
 // ---------- Receipt ----------
@@ -586,7 +730,7 @@ function showReceipt(sale) {
     <div class="line"><span>Tax (${sale.taxPct}%)</span><span>${fmt(sale.taxAmt)}</span></div>
     <div class="line"><strong>Total</strong><strong>${fmt(sale.total)}</strong></div>
     <div class="line"><span>Paid (${esc(sale.method)})</span><span>${fmt(sale.cashReceived ?? sale.total)}</span></div>
-    ${sale.change ? `<div class="line"><span>Change</span><span>${fmt(sale.change)}</span></div>` : ""}
+    ${sale.method === "Cash" && sale.change != null ? `<div class="line"><span>Change</span><span>${fmt(sale.change)}</span></div>` : ""}
     <hr />
     <div class="r-foot">${esc(settings.receiptFooter)}</div>
   `;
@@ -602,6 +746,60 @@ const itemTableBody = document.getElementById("itemTableBody");
 const itemIdField = document.getElementById("itemId");
 const itemSubmitBtn = document.getElementById("itemSubmitBtn");
 const cancelEditBtn = document.getElementById("cancelEdit");
+
+// Manage Items mutations use the shared withInventoryLock defined above so a
+// stale form can never overwrite newer stock or edits from checkout or another tab.
+
+function readItemsForUpdate() {
+  const raw = localStorage.getItem(STORAGE_ITEMS);
+  if (raw === null) return defaultItems.map((item) => ({ ...item }));
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) throw new Error("Stored items are not a list");
+  return parsed;
+}
+
+function readCatalogLayoutForUpdate() {
+  const raw = localStorage.getItem(STORAGE_LAYOUT);
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Stored layout is not a map");
+  return parsed;
+}
+
+function writeCatalogLayout(layout) {
+  localStorage.setItem(STORAGE_LAYOUT, JSON.stringify(layout));
+}
+
+function restoreRawValue(key, raw) {
+  if (raw === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, raw);
+}
+
+// Snapshot of the form at the moment Edit was opened, used to tell which
+// fields the owner actually changed (fillItemForm and readItemForm below).
+let itemEditSnapshot = null;
+let itemSaveInProgress = false;
+
+function readItemForm() {
+  const stockRaw = document.getElementById("itemStock").value;
+  return {
+    name: document.getElementById("itemName").value.trim(),
+    price: Number(document.getElementById("itemPrice").value),
+    category: document.getElementById("itemCategory").value.trim(),
+    stock: stockRaw === "" ? null : Number(stockRaw),
+  };
+}
+
+function fillItemForm(item) {
+  itemIdField.value = item.id;
+  document.getElementById("itemName").value = item.name;
+  document.getElementById("itemPrice").value = item.price;
+  document.getElementById("itemCategory").value = item.category || "";
+  document.getElementById("itemStock").value = hasStock(item) ? item.stock : "";
+  itemSubmitBtn.textContent = "Update Item";
+  cancelEditBtn.classList.remove("hidden");
+  itemEditSnapshot = readItemForm();
+}
 
 document.getElementById("btnManage").addEventListener("click", () => protectedAction(() => {
   resetItemForm();
@@ -634,40 +832,104 @@ function renderItemTable() {
     .join("");
 }
 
-itemTableBody.addEventListener("click", (e) => {
+itemTableBody.addEventListener("click", async (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
   const id = e.target.closest("tr").dataset.id;
   if (["up", "down"].includes(btn.dataset.action)) {
-    const index = items.findIndex((i) => i.id === id);
-    const next = btn.dataset.action === "up" ? index - 1 : index + 1;
-    if (next >= 0 && next < items.length) [items[index], items[next]] = [items[next], items[index]];
-    items.forEach((item, order) => { catalogLayout[item.id] = { ...(catalogLayout[item.id] || {}), order }; });
-    saveItems(items); saveCatalogLayout(); renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        const latestLayout = readCatalogLayoutForUpdate();
+        const index = latestItems.findIndex((i) => i.id === id);
+        if (index === -1) {
+          return { ok: false, items: latestItems, layout: latestLayout, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const next = btn.dataset.action === "up" ? index - 1 : index + 1;
+        if (next < 0 || next >= latestItems.length) return { ok: true, items: latestItems, layout: latestLayout };
+        const updatedItems = latestItems.slice();
+        [updatedItems[index], updatedItems[next]] = [updatedItems[next], updatedItems[index]];
+        // Recompute order on the freshest layout so pins and other tabs' tile
+        // changes survive this reorder.
+        const updatedLayout = { ...latestLayout };
+        updatedItems.forEach((item, order) => { updatedLayout[item.id] = { ...(updatedLayout[item.id] || {}), order }; });
+        const prevItemsRaw = localStorage.getItem(STORAGE_ITEMS);
+        const prevLayoutRaw = localStorage.getItem(STORAGE_LAYOUT);
+        try {
+          saveItems(updatedItems);
+          writeCatalogLayout(updatedLayout);
+        } catch (err) {
+          // Keep items and tile order consistent if the second write fails.
+          try {
+            restoreRawValue(STORAGE_ITEMS, prevItemsRaw);
+            restoreRawValue(STORAGE_LAYOUT, prevLayoutRaw);
+          } catch {}
+          throw err;
+        }
+        return { ok: true, items: updatedItems, layout: updatedLayout };
+      });
+      items = outcome.items;
+      catalogLayout = outcome.layout;
+      if (!outcome.ok) toast(outcome.error, "error");
+      renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    } catch (err) {
+      toast("Could not reorder items. Please try again.", "error");
+      try { items = readItemsForUpdate(); catalogLayout = readCatalogLayoutForUpdate(); } catch {}
+      renderItemTable(); refreshCategoryFilter(); renderCatalog(); return;
+    }
   }
   if (btn.dataset.action === "pin") {
-    catalogLayout[id] = { ...(catalogLayout[id] || {}), pinned: !catalogLayout[id]?.pinned };
-    saveCatalogLayout(); renderItemTable(); renderCatalog(); return;
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        const latestLayout = readCatalogLayoutForUpdate();
+        if (!latestItems.some((i) => i.id === id)) {
+          return { ok: false, items: latestItems, layout: latestLayout, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const updatedLayout = { ...latestLayout, [id]: { ...(latestLayout[id] || {}), pinned: !latestLayout[id]?.pinned } };
+        writeCatalogLayout(updatedLayout);
+        return { ok: true, items: latestItems, layout: updatedLayout };
+      });
+      items = outcome.items;
+      catalogLayout = outcome.layout;
+      if (!outcome.ok) toast(outcome.error, "error");
+      renderItemTable(); renderCatalog(); return;
+    } catch (err) {
+      toast("Could not update the tile. Please try again.", "error");
+      try { items = readItemsForUpdate(); catalogLayout = readCatalogLayoutForUpdate(); } catch {}
+      renderItemTable(); renderCatalog(); return;
+    }
   }
   if (btn.dataset.action === "delete") {
     if (!confirm("Delete this item?")) return;
-    items = items.filter((i) => i.id !== id);
-    saveItems(items);
-    resetItemForm();
-  } else {
-    const item = items.find((i) => i.id === id);
-    itemIdField.value = item.id;
-    document.getElementById("itemName").value = item.name;
-    document.getElementById("itemPrice").value = item.price;
-    document.getElementById("itemCategory").value = item.category || "";
-    document.getElementById("itemStock").value = hasStock(item) ? item.stock : "";
-    itemSubmitBtn.textContent = "Update Item";
-    cancelEditBtn.classList.remove("hidden");
+    try {
+      const outcome = await withInventoryLock(async () => {
+        const latestItems = readItemsForUpdate();
+        if (!latestItems.some((i) => i.id === id)) {
+          return { ok: false, items: latestItems, error: "This item was already deleted. The list has been refreshed." };
+        }
+        const updatedItems = latestItems.filter((i) => i.id !== id);
+        saveItems(updatedItems);
+        return { ok: true, items: updatedItems };
+      });
+      items = outcome.items;
+      if (!outcome.ok) toast(outcome.error, "error");
+      resetItemForm();
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+    } catch (err) {
+      toast("Could not delete the item. Please try again.", "error");
+      try { items = readItemsForUpdate(); } catch {}
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+    }
     return;
   }
-  renderItemTable();
-  refreshCategoryFilter();
-  renderCatalog();
+  const item = items.find((i) => i.id === id);
+  if (!item) return;
+  fillItemForm(item);
 });
 
 function resetItemForm() {
@@ -675,30 +937,109 @@ function resetItemForm() {
   itemIdField.value = "";
   itemSubmitBtn.textContent = "Add Item";
   cancelEditBtn.classList.add("hidden");
+  itemEditSnapshot = null;
 }
 cancelEditBtn.addEventListener("click", resetItemForm);
 
-itemForm.addEventListener("submit", (e) => {
+itemForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const name = document.getElementById("itemName").value.trim();
-  const price = Number(document.getElementById("itemPrice").value);
-  const category = document.getElementById("itemCategory").value.trim();
+  if (itemSaveInProgress) return;
+  const current = readItemForm();
   const stockRaw = document.getElementById("itemStock").value;
-  if (!name || isNaN(price)) return;
-
-  const payload = { name, price, category, stock: stockRaw === "" ? null : Number(stockRaw) };
-  const editingId = itemIdField.value;
-  if (editingId) {
-    const item = items.find((i) => i.id === editingId);
-    Object.assign(item, payload);
-  } else {
-    items.push({ id: Date.now().toString(), ...payload });
+  if (!current.name) {
+    toast("Item name is required.", "error");
+    return;
   }
-  saveItems(items);
-  resetItemForm();
-  renderItemTable();
-  refreshCategoryFilter();
-  renderCatalog();
+  if (!Number.isFinite(current.price)) {
+    toast("Price must be a valid number.", "error");
+    return;
+  }
+  if (stockRaw !== "" && !Number.isFinite(current.stock)) {
+    toast("Stock must be a valid number.", "error");
+    return;
+  }
+  const editingId = itemIdField.value;
+  const snapshot = itemEditSnapshot;
+  if (editingId && !snapshot) {
+    toast("The item being edited was reloaded. Open it again to make changes.", "error");
+    resetItemForm();
+    return;
+  }
+
+  itemSaveInProgress = true;
+  itemSubmitBtn.disabled = true;
+  try {
+    const outcome = await withInventoryLock(async () => {
+      // Always merge into the freshest stored list, never the copy this tab
+      // loaded at startup: another tab may have sold or edited items since.
+      const latestItems = readItemsForUpdate();
+      if (editingId) {
+        const index = latestItems.findIndex((i) => i.id === editingId);
+        if (index === -1) {
+          return { ok: false, items: latestItems, error: "This item no longer exists. The list has been refreshed." };
+        }
+        const stored = latestItems[index];
+        const updated = { ...stored };
+        if (current.name !== snapshot.name) updated.name = current.name;
+        if (current.price !== snapshot.price) updated.price = current.price;
+        if (current.category !== snapshot.category) updated.category = current.category;
+        const stockChanged = current.stock !== snapshot.stock;
+        if (stockChanged) {
+          const storedStock = hasStock(stored) ? Number(stored.stock) : null;
+          // Only reject when the owner explicitly changed stock and the stored
+          // stock moved underneath them; a price-only edit leaves stock alone.
+          if (storedStock !== snapshot.stock) {
+            return {
+              ok: false,
+              items: latestItems,
+              error: `Stock for ${stored.name} changed in another tab (now ${storedStock === null ? "not tracked" : storedStock}). The item was reloaded; enter the new stock again if you still want to change it.`,
+            };
+          }
+          updated.stock = current.stock;
+        }
+        const updatedItems = latestItems.slice();
+        updatedItems[index] = updated;
+        saveItems(updatedItems);
+        return { ok: true, items: updatedItems };
+      }
+
+      const takenIds = new Set(latestItems.map((i) => String(i.id)));
+      let newId = Date.now();
+      while (takenIds.has(String(newId))) newId += 1;
+      const updatedItems = [...latestItems, { id: String(newId), ...current }];
+      saveItems(updatedItems);
+      return { ok: true, items: updatedItems };
+    });
+
+    items = outcome.items;
+    if (!outcome.ok) {
+      if (editingId) {
+        const latestItem = items.find((i) => i.id === editingId);
+        if (latestItem) fillItemForm(latestItem);
+        else resetItemForm();
+      }
+      toast(outcome.error, "error");
+      renderItemTable();
+      refreshCategoryFilter();
+      renderCatalog();
+      return;
+    }
+    resetItemForm();
+    renderItemTable();
+    refreshCategoryFilter();
+    renderCatalog();
+  } catch (err) {
+    // Lock timeout, storage quota error or unreadable data: keep the form
+    // intact and tell the user instead of pretending the save worked.
+    toast("Could not save the item. Please try again.", "error");
+    try { items = readItemsForUpdate(); } catch {}
+    renderItemTable();
+    refreshCategoryFilter();
+    renderCatalog();
+  } finally {
+    itemSaveInProgress = false;
+    itemSubmitBtn.disabled = false;
+  }
 });
 
 // ---------- Sales History + CSV ----------
@@ -752,6 +1093,15 @@ document.getElementById("exportCsv").addEventListener("click", () => {
 
 // ---------- Daily Summary ----------
 document.getElementById("btnSummary").addEventListener("click", () => protectedAction(() => {
+  // Another tab may have sold the last unit since this tab opened.
+  // Never seed defaults or overwrite the active cart when reading a report.
+  let summaryItems;
+  try {
+    summaryItems = JSON.parse(localStorage.getItem(STORAGE_ITEMS));
+    if (!Array.isArray(summaryItems)) throw new Error('Missing inventory');
+  } catch {
+    return toast("Cannot load current stock. Please reopen the summary.", "error");
+  }
   const today = new Date().toDateString();
   const sales = loadSales().filter((s) => new Date(s.date).toDateString() === today);
   const total = sales.reduce((s, x) => s + x.total, 0);
@@ -778,7 +1128,7 @@ document.getElementById("btnSummary").addEventListener("click", () => protectedA
     ${topList.map(([n, q]) => `<div class="line"><span>${esc(n)}</span><span>${q} sold</span></div>`).join("") || "<p class='muted'>None</p>"}
     <hr />
     <h4>Low stock (≤5)</h4>
-    ${items.filter((i) => hasStock(i) && Number(i.stock) <= 5).map((i) => `<div class="line"><span>${esc(i.name)}</span><span>${i.stock} left</span></div>`).join("") || "<p class='muted'>All good</p>"}
+    ${summaryItems.filter((i) => hasStock(i) && Number(i.stock) <= 5).map((i) => `<div class="line"><span>${esc(i.name)}</span><span>${i.stock} left</span></div>`).join("") || "<p class='muted'>All good</p>"}
   `;
   document.getElementById("summaryModal").classList.remove("hidden");
 }));
@@ -852,9 +1202,54 @@ function applySettings() {
   taxInput.value = settings.defaultTax;
 }
 
-document.getElementById("exportData").addEventListener("click", () => {
-  const backup = { items, sales: loadSales(), settings, exportedAt: new Date().toISOString() };
-  download(`pos-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2), "application/json");
+// Export reads a single fresh snapshot from storage instead of mixing in-memory
+// state from this tab with newer data saved by another tab. The read shares the
+// single inventory lock with checkout and catalog mutations.
+function readExportList(raw, label, fallback) {
+  if (raw === null) return fallback();
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new Error(`Stored ${label} are not valid JSON`); }
+  if (!Array.isArray(parsed)) throw new Error(`Stored ${label} are not a list`);
+  return parsed;
+}
+
+function readExportSettings(raw) {
+  if (raw === null) return { ...defaultSettings };
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new Error("Stored settings are not valid JSON"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Stored settings are not an object");
+  }
+  // Copy only known backup fields so credentials or private fields can never leak.
+  const clean = {};
+  for (const key of Object.keys(defaultSettings)) {
+    clean[key] = parsed[key] === undefined ? defaultSettings[key] : parsed[key];
+  }
+  return clean;
+}
+
+async function readBackupSnapshot() {
+  return withInventoryLock(async () => {
+    // Let pending storage writes from another tab land before snapshotting.
+    await new Promise((r) => setTimeout(r, 0));
+    const freshItems = readExportList(
+      localStorage.getItem(STORAGE_ITEMS),
+      "items",
+      () => defaultItems.map((item) => ({ ...item }))
+    );
+    const freshSales = readExportList(localStorage.getItem(STORAGE_SALES), "sales", () => []);
+    const freshSettings = readExportSettings(localStorage.getItem(STORAGE_SETTINGS));
+    return { items: freshItems, sales: freshSales, settings: freshSettings, exportedAt: new Date().toISOString() };
+  });
+}
+
+document.getElementById("exportData").addEventListener("click", async () => {
+  try {
+    const backup = await readBackupSnapshot();
+    download(`pos-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2), "application/json");
+  } catch (err) {
+    toast("Could not export backup: " + err.message, "error");
+  }
 });
 
 document.getElementById("importDataBtn").addEventListener("click", () => document.getElementById("importFile").click());
